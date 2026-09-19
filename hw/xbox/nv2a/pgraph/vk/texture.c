@@ -1317,6 +1317,7 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
                 snode->hash = content_hash;
                 snode->draw_time = 0;
             }
+            snode->possibly_dirty = false;
         }
 
         snode->possibly_dirty = false;
