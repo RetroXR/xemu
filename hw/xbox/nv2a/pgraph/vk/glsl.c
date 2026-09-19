@@ -262,6 +262,12 @@ GByteArray *pgraph_vk_compile_glsl_to_spv(PGRAPHVkState *r,
         target_spv = GLSLANG_TARGET_SPV_1_3;
     }
 
+    /* Debugging aid: SPIR-V 1.5 has discard compile to OpKill, not demote */
+    if (getenv("XEMU_VK_SPV15") && target_spv > GLSLANG_TARGET_SPV_1_5) {
+        client_version = GLSLANG_TARGET_VULKAN_1_2;
+        target_spv = GLSLANG_TARGET_SPV_1_5;
+    }
+
     const glslang_input_t input = {
         .language = GLSLANG_SOURCE_GLSL,
         .stage = stage,
