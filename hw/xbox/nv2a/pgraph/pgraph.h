@@ -261,6 +261,7 @@ typedef struct PGRAPHState {
     QemuEvent sync_complete;
 
     bool framebuffer_in_use;
+    unsigned int framebuffer_serial; /* Counts the display images composed */
 
     enum {
         PGRAPH_RENDERER_SWITCH_PHASE_IDLE,
