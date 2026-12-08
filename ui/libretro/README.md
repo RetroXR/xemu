@@ -117,12 +117,17 @@ again in the same process, so this is not a conventional core:
   from constructors, so a frontend that loads the core just to query it and
   unloads it again would otherwise pull the code out from under them.
 - Frontends also load copies of the core file, one per instance they create
-  (libretro-godot does). Every copy is a module with its own QEMU, but the
-  machine has to stay the only one in the process: it holds the disk images.
-  The module loaded first owns it and publishes its entry points in the
-  `XEMU_LIBRETRO_PRIMARY` environment variable; modules loaded later forward
-  their libretro calls there. Only one instance can have content loaded at a
-  time, a second `retro_load_game()` fails with a message.
+  (libretro-godot does). Every copy is a module with its own QEMU, and any of
+  them can run a machine, but a machine holds its disk images open and cannot
+  be torn down. So there is one machine per *console*, the "Console" option
+  (`xemu_console`, 1-8, read at load): a module loading content drives the
+  machine of that console wherever it runs, parked since an earlier game, and
+  creates one only when the console has none. The registry of machines lives
+  in the module loaded first, which leaves its address in the
+  `XEMU_LIBRETRO_MACHINES` environment variable; a module forwards the calls
+  of its frontend instance to the machine it is bound to. Several consoles run
+  at once, each with its own hard disk, EEPROM and memory units; loading a
+  console that is already running fails with a message.
 - Video is a software framebuffer, which makes the core independent of the
   frontend's video driver at the cost of a readback per frame. The Vulkan
   renderer reads its display image back itself and needs no GL. The OpenGL
@@ -141,6 +146,21 @@ again in the same process, so this is not a conventional core:
   interpreter), HRTF, voice resampler
   (linear by default on Android, sinc elsewhere), and a memory unit
   for each of the two expansion slots of every port.
+- Consoles 2-8 keep their files in `<save directory>/xemu/console<N>/`: a hard
+  disk copied from the system directory (never used in place) and an EEPROM
+  generated for them, never copied, so each has a MAC address of its own.
+- The Ethernet port, on a frontend that offers the link interface
+  (`RETRO_ENVIRONMENT_GET_LINK_INTERFACE`, libretro/RetroArch#19454, defined in
+  `libretro_link.h`): link port 0, protocol `ethernet`, one message per
+  Ethernet II frame, broadcast to every console on the bus, which is the wire
+  the frontend's Dolphin and PCSX2 cores speak too. `net.c` puts a client on
+  the NIC's hub. The machine runs in real time and is never held at a tick: it
+  publishes its virtual clock (ns) with a horizon far ahead and asks to advance
+  no further than it is, and hands frames over as they arrive. The link is up
+  while another console is attached to the same bus, so the dashboard shows the
+  cable, and games find each other the way two consoles on a crossover cable
+  did (system link needs no DHCP server). Several consoles in one frontend,
+  cabled to each other, play system link.
 - `xemu_libretro.info` in this directory is the matching core info file.
 
 Set `XEMU_LIBRETRO_LOG=<file>` to send the core's stdout/stderr (QEMU's own

@@ -122,6 +122,31 @@ static struct retro_core_option_v2_definition definitions[] = {
         "save",
     },
     {
+        "xemu_console",
+        "System > Console",
+        "Console",
+        "Which console this is, for a frontend that runs several at once, "
+        "e.g. for system link. Console 1 uses the hard disk, EEPROM and "
+        "memory units described above. Every other console keeps its own "
+        "in a folder of the save directory (console2, ...): a hard disk "
+        "copied from the system directory and an EEPROM generated for it, "
+        "so that each console has a MAC address of its own." RESTART,
+        NULL,
+        "system",
+        {
+            { "1", NULL },
+            { "2", NULL },
+            { "3", NULL },
+            { "4", NULL },
+            { "5", NULL },
+            { "6", NULL },
+            { "7", NULL },
+            { "8", NULL },
+            { NULL, NULL },
+        },
+        "1",
+    },
+    {
         "xemu_renderer",
         "Video > Renderer",
         "Renderer",

@@ -105,6 +105,24 @@ static enum { ASPECT_AUTO, ASPECT_4_3, ASPECT_16_9 } aspect_mode;
 static int surface_scale = 1;
 static bool game_loaded;
 
+/*
+ * The console this module's machine is, from 1, or 0 before it is created.
+ * Console 1 keeps its disks in <save>/xemu, the others in a folder of it.
+ */
+#define MAX_CONSOLES 8
+static int machine_console;
+
+static char *machine_save_dir(const char *save_dir)
+{
+    if (machine_console > 1) {
+        char *name = g_strdup_printf("console%d", machine_console);
+        char *dir = g_build_filename(save_dir, "xemu", name, NULL);
+        g_free(name);
+        return dir;
+    }
+    return g_build_filename(save_dir, "xemu", NULL);
+}
+
 /* ------------------------------------------------------------------------ */
 
 void xemu_libretro_log(int level, const char *fmt, ...)
@@ -435,6 +453,7 @@ static void *core_thread_fn(void *opaque)
 
     xemu_main_loop_lock();
     xemu_input_init();
+    xemu_libretro_net_init();
     xemu_main_loop_unlock();
 
     if (!xemu_libretro_video_make_current()) {
@@ -541,7 +560,7 @@ static void apply_variables(bool startup)
 
             char *path = NULL;
             if (save_dir && *save_dir && variable_is(key, "enabled", false)) {
-                char *dir = g_build_filename(save_dir, "xemu", NULL);
+                char *dir = machine_save_dir(save_dir);
                 char *name = g_strdup_printf("memory_unit_port%d%s.img",
                                              port + 1, suffix);
                 g_mkdir_with_parents(dir, 0755);
@@ -681,7 +700,7 @@ static char *get_save_copy(const char *src, const char *name)
         return NULL;
     }
 
-    char *dir = g_build_filename(save_dir, "xemu", NULL);
+    char *dir = machine_save_dir(save_dir);
     char *dst = g_build_filename(dir, name, NULL);
     g_mkdir_with_parents(dir, 0755);
     g_free(dir);
@@ -766,6 +785,12 @@ static bool configure(const char *game_path)
     }
     /* Paths from an xemu.toml are used as they are */
     bool in_place = variable_is("xemu_hdd_location", "system", false);
+    if (machine_console > 1 && in_place) {
+        /* Console 1 may have them open: every other one has copies */
+        xemu_libretro_log(RETRO_LOG_WARN, "Console %d keeps its own hard "
+                          "disk in the save directory\n", machine_console);
+        in_place = false;
+    }
     if (!g_file_test(g_config.sys.files.hdd_path, G_FILE_TEST_IS_REGULAR)) {
         char *path = find_file(dirs, hdd_names, ".qcow2", NULL);
         char *copy = in_place ? NULL : get_save_copy(path, hdd_names[0]);
@@ -783,6 +808,15 @@ static bool configure(const char *game_path)
     if (!g_file_test(g_config.sys.files.eeprom_path, G_FILE_TEST_IS_REGULAR)) {
         /* Generated on first start when there is none */
         char *path = find_file(dirs, eeprom_names, "eeprom.bin", eeprom_sizes);
+        if (machine_console > 1) {
+            /*
+             * A copy would carry console 1's MAC address, and two consoles
+             * with one address cannot talk on a network: this one gets an
+             * EEPROM generated for it, with a MAC and a serial of its own.
+             */
+            g_free(path);
+            path = NULL;
+        }
         char *copy = in_place ? NULL : get_save_copy(path, eeprom_names[0]);
         if (!copy && !path) {
             path = g_build_filename(xemu_dir, eeprom_names[0], NULL);
@@ -871,13 +905,22 @@ static bool configure(const char *game_path)
 /*
  * Frontends load a core more than once: to query it, or as a copy of the file
  * for every instance they create. Each copy is a module with globals and a
- * QEMU of its own, but there is one machine per process, with its disk images
- * open. The module that is loaded first owns it and leaves the addresses of
- * its entry points in the environment, which is the one thing all of them
- * share, and the ones loaded later forward their calls.
+ * QEMU of its own, and any of them can run a machine. But a machine holds its
+ * console's disk images open and cannot be torn down, so the machines are
+ * found through a registry, by console: a module loading content drives the
+ * machine of that console wherever it runs, parked since an earlier game,
+ * and creates one only when the console has none. Several consoles run at
+ * once, each in the module that created it.
+ *
+ * So a module plays two parts. It is the front for the frontend instance
+ * that loaded it, which keeps that instance's callbacks (front_*) and the
+ * machine it drives (bound), and it may host a machine that some instance
+ * drives, which uses the callbacks that instance handed it (environ_cb, ...).
+ * The registry lives in the module loaded first; its address is left in the
+ * environment, the one thing all of the modules share.
  */
-#define PRIMARY_ENV_VAR "XEMU_LIBRETRO_PRIMARY"
-#define PRIMARY_API_VERSION 1
+#define REGISTRY_ENV_VAR "XEMU_LIBRETRO_MACHINES"
+#define REGISTRY_VERSION 1
 
 typedef struct XemuLibretroApi {
     void (*set_environment)(retro_environment_t);
@@ -887,59 +930,99 @@ typedef struct XemuLibretroApi {
     void (*set_input_poll)(retro_input_poll_t);
     void (*set_input_state)(retro_input_state_t);
     void (*init)(void);
-    void (*deinit)(void);
     void (*get_system_av_info)(struct retro_system_av_info *);
     void (*set_controller_port_device)(unsigned, unsigned);
     void (*reset)(void);
-    bool (*load_game)(const struct retro_game_info *);
-    void (*unload_game)(void);
+    bool (*load)(const char *game_path, int console);
+    void (*unload)(void);
     void (*run)(void);
 } XemuLibretroApi;
 
-static const XemuLibretroApi primary_api = {
-    retro_set_environment,
-    retro_set_video_refresh,
-    retro_set_audio_sample,
-    retro_set_audio_sample_batch,
-    retro_set_input_poll,
-    retro_set_input_state,
-    retro_init,
-    retro_deinit,
-    retro_get_system_av_info,
-    retro_set_controller_port_device,
-    retro_reset,
-    retro_load_game,
-    retro_unload_game,
-    retro_run,
+typedef struct MachineRegistry {
+    int lock;
+    /* The module whose machine is console i + 1 */
+    const XemuLibretroApi *machine[MAX_CONSOLES];
+    /* The module whose frontend instance has content loaded on it */
+    const XemuLibretroApi *driver[MAX_CONSOLES];
+} MachineRegistry;
+
+static void machine_set_environment(retro_environment_t cb);
+static void machine_set_video_refresh(retro_video_refresh_t cb);
+static void machine_set_audio_sample(retro_audio_sample_t cb);
+static void machine_set_audio_sample_batch(retro_audio_sample_batch_t cb);
+static void machine_set_input_poll(retro_input_poll_t cb);
+static void machine_set_input_state(retro_input_state_t cb);
+static void machine_init(void);
+static void machine_get_system_av_info(struct retro_system_av_info *info);
+static void machine_set_controller_port_device(unsigned port,
+                                               unsigned device);
+static void machine_reset(void);
+static bool machine_load(const char *game_path, int console);
+static void machine_unload(void);
+static void machine_run(void);
+
+/* This module's machine; its address also identifies the module */
+static const XemuLibretroApi module_api = {
+    machine_set_environment,
+    machine_set_video_refresh,
+    machine_set_audio_sample,
+    machine_set_audio_sample_batch,
+    machine_set_input_poll,
+    machine_set_input_state,
+    machine_init,
+    machine_get_system_av_info,
+    machine_set_controller_port_device,
+    machine_reset,
+    machine_load,
+    machine_unload,
+    machine_run,
 };
 
-/* Set in the modules that are not the primary one */
-static const XemuLibretroApi *primary;
+static MachineRegistry own_registry;
+static MachineRegistry *registry;
 
-#define FORWARD_TO_PRIMARY(call) \
-    do {                         \
-        if (primary) {           \
-            primary->call;       \
-            return;              \
-        }                        \
-    } while (0)
+/* The front: what the frontend instance that loaded this module gave it */
+static retro_environment_t front_environ_cb;
+static retro_video_refresh_t front_video_cb;
+static retro_audio_sample_t front_audio_cb;
+static retro_audio_sample_batch_t front_audio_batch_cb;
+static retro_input_poll_t front_input_poll_cb;
+static retro_input_state_t front_input_state_cb;
+static unsigned front_port_device[XEMU_LIBRETRO_NUM_PORTS];
+static bool front_port_set[XEMU_LIBRETRO_NUM_PORTS];
+static const XemuLibretroApi *bound;
+static int bound_console;
 
-static void find_primary_module(void)
+static void find_registry(void)
 {
     /* Children of the frontend inherit the variable, hence the pid */
-    const char *value = g_getenv(PRIMARY_ENV_VAR);
+    const char *value = g_getenv(REGISTRY_ENV_VAR);
     int version, pid;
-    void *api;
-    if (value && sscanf(value, "%d:%d:%p", &version, &pid, &api) == 3 &&
-        version == PRIMARY_API_VERSION && pid == getpid()) {
-        primary = api;
+    void *shared;
+    if (value && sscanf(value, "%d:%d:%p", &version, &pid, &shared) == 3 &&
+        version == REGISTRY_VERSION && pid == getpid()) {
+        registry = shared;
         return;
     }
 
-    char *mine = g_strdup_printf("%d:%d:%p", PRIMARY_API_VERSION,
-                                 (int)getpid(), &primary_api);
-    g_setenv(PRIMARY_ENV_VAR, mine, TRUE);
+    registry = &own_registry;
+    char *mine = g_strdup_printf("%d:%d:%p", REGISTRY_VERSION, (int)getpid(),
+                                 (void *)registry);
+    g_setenv(REGISTRY_ENV_VAR, mine, TRUE);
     g_free(mine);
+}
+
+/* Held for a few instructions, by modules with no glib in common */
+static void registry_lock(void)
+{
+    while (qatomic_cmpxchg(&registry->lock, 0, 1) != 0) {
+        g_thread_yield();
+    }
+}
+
+static void registry_unlock(void)
+{
+    qatomic_store_release(&registry->lock, 0);
 }
 
 /*
@@ -949,7 +1032,7 @@ static void find_primary_module(void)
  */
 static void __attribute__((constructor)) pin_module(void)
 {
-    find_primary_module();
+    find_registry();
 
 #ifdef _WIN32
     HMODULE module;
@@ -972,10 +1055,17 @@ RETRO_API unsigned retro_api_version(void)
     return RETRO_API_VERSION;
 }
 
+static void machine_set_environment(retro_environment_t cb)
+{
+    environ_cb = cb;
+}
+
 RETRO_API void retro_set_environment(retro_environment_t cb)
 {
-    FORWARD_TO_PRIMARY(set_environment(cb));
-    environ_cb = cb;
+    front_environ_cb = cb;
+    if (bound) {
+        bound->set_environment(cb);
+    }
 
     bool no_game = true;
     cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &no_game);
@@ -994,39 +1084,77 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
     cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void *)ports);
 }
 
+static void machine_set_video_refresh(retro_video_refresh_t cb)
+{
+    video_cb = cb;
+}
+
 RETRO_API void retro_set_video_refresh(retro_video_refresh_t cb)
 {
-    FORWARD_TO_PRIMARY(set_video_refresh(cb));
-    video_cb = cb;
+    front_video_cb = cb;
+    if (bound) {
+        bound->set_video_refresh(cb);
+    }
+}
+
+static void machine_set_audio_sample(retro_audio_sample_t cb)
+{
+    audio_cb = cb;
 }
 
 RETRO_API void retro_set_audio_sample(retro_audio_sample_t cb)
 {
-    FORWARD_TO_PRIMARY(set_audio_sample(cb));
-    audio_cb = cb;
+    front_audio_cb = cb;
+    if (bound) {
+        bound->set_audio_sample(cb);
+    }
+}
+
+static void machine_set_audio_sample_batch(retro_audio_sample_batch_t cb)
+{
+    audio_batch_cb = cb;
 }
 
 RETRO_API void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb)
 {
-    FORWARD_TO_PRIMARY(set_audio_sample_batch(cb));
-    audio_batch_cb = cb;
+    front_audio_batch_cb = cb;
+    if (bound) {
+        bound->set_audio_sample_batch(cb);
+    }
+}
+
+static void machine_set_input_poll(retro_input_poll_t cb)
+{
+    input_poll_cb = cb;
 }
 
 RETRO_API void retro_set_input_poll(retro_input_poll_t cb)
 {
-    FORWARD_TO_PRIMARY(set_input_poll(cb));
-    input_poll_cb = cb;
+    front_input_poll_cb = cb;
+    if (bound) {
+        bound->set_input_poll(cb);
+    }
+}
+
+static void machine_set_input_state(retro_input_state_t cb)
+{
+    input_state_cb = cb;
 }
 
 RETRO_API void retro_set_input_state(retro_input_state_t cb)
 {
-    FORWARD_TO_PRIMARY(set_input_state(cb));
-    input_state_cb = cb;
+    front_input_state_cb = cb;
+    if (bound) {
+        bound->set_input_state(cb);
+    }
 }
 
 RETRO_API void retro_init(void)
 {
-    FORWARD_TO_PRIMARY(init());
+}
+
+static void machine_init(void)
+{
     retro_thread = g_thread_self();
 
     struct retro_log_callback log;
@@ -1045,7 +1173,6 @@ RETRO_API void retro_init(void)
 
 RETRO_API void retro_deinit(void)
 {
-    FORWARD_TO_PRIMARY(deinit());
 }
 
 RETRO_API void retro_get_system_info(struct retro_system_info *info)
@@ -1071,7 +1198,11 @@ static void fill_geometry(struct retro_game_geometry *geom)
 
 RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info)
 {
-    FORWARD_TO_PRIMARY(get_system_av_info(info));
+    (bound ?: &module_api)->get_system_av_info(info);
+}
+
+static void machine_get_system_av_info(struct retro_system_av_info *info)
+{
     memset(info, 0, sizeof(*info));
     fill_geometry(&info->geometry);
     info->timing.fps = FRAME_RATE;
@@ -1080,7 +1211,19 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info)
 
 RETRO_API void retro_set_controller_port_device(unsigned port, unsigned device)
 {
-    FORWARD_TO_PRIMARY(set_controller_port_device(port, device));
+    if (port < XEMU_LIBRETRO_NUM_PORTS) {
+        /* Handed to whichever machine this instance drives next */
+        front_port_device[port] = device;
+        front_port_set[port] = true;
+    }
+    if (bound) {
+        bound->set_controller_port_device(port, device);
+    }
+}
+
+static void machine_set_controller_port_device(unsigned port,
+                                               unsigned device)
+{
     if (port >= XEMU_LIBRETRO_NUM_PORTS) {
         return;
     }
@@ -1095,7 +1238,13 @@ RETRO_API void retro_set_controller_port_device(unsigned port, unsigned device)
 
 RETRO_API void retro_reset(void)
 {
-    FORWARD_TO_PRIMARY(reset());
+    if (bound) {
+        bound->reset();
+    }
+}
+
+static void machine_reset(void)
+{
     g_mutex_lock(&state_lock);
     cmd_reset = true;
     g_mutex_unlock(&state_lock);
@@ -1150,22 +1299,121 @@ static void set_input_descriptors(void)
     environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
 }
 
+static void front_message(const char *msg)
+{
+    struct retro_message m = { msg, 600 };
+    if (front_environ_cb) {
+        front_environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &m);
+    }
+}
+
+static void front_log(int level, const char *msg)
+{
+    struct retro_log_callback log;
+    if (front_environ_cb &&
+        front_environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log)) {
+        log.log((enum retro_log_level)level, "[xemu] %s\n", msg);
+    } else {
+        fprintf(stderr, "[xemu] %s\n", msg);
+    }
+}
+
+static int front_console(void)
+{
+    struct retro_variable var = { "xemu_console", NULL };
+    int console = 1;
+    if (front_environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        console = atoi(var.value);
+    }
+    return CLAMP(console, 1, MAX_CONSOLES);
+}
+
 RETRO_API bool retro_load_game(const struct retro_game_info *game)
 {
-    if (primary) {
-        return primary->load_game(game);
-    }
-
     const char *game_path = game ? game->path : NULL;
     if (game_path && !*game_path) {
         /* An empty tray, to a frontend that always passes a path */
         game_path = NULL;
     }
+
+    if (bound) {
+        /* Loaded again without an unload in between */
+        retro_unload_game();
+    }
+
+    int console = front_console();
+    int i = console - 1;
+    const XemuLibretroApi *machine;
+    bool busy = false, created = false, elsewhere = false;
+
+    registry_lock();
+    machine = registry->machine[i];
+    if (registry->driver[i] && registry->driver[i] != &module_api) {
+        busy = true;
+    } else if (!machine && machine_console) {
+        /* One machine to a module, and this one's is another console */
+        elsewhere = true;
+    } else {
+        if (!machine) {
+            machine = registry->machine[i] = &module_api;
+            machine_console = console;
+            created = true;
+        }
+        registry->driver[i] = &module_api;
+    }
+    registry_unlock();
+
+    if (busy || elsewhere) {
+        char *msg = busy ?
+            g_strdup_printf("xemu: console %d is already running", console) :
+            g_strdup_printf("xemu: this instance already ran console %d; "
+                            "restart the frontend to start console %d here",
+                            machine_console, console);
+        front_log(RETRO_LOG_ERROR, msg);
+        front_message(msg);
+        g_free(msg);
+        return false;
+    }
+
+    machine->set_environment(front_environ_cb);
+    machine->set_video_refresh(front_video_cb);
+    machine->set_audio_sample(front_audio_cb);
+    machine->set_audio_sample_batch(front_audio_batch_cb);
+    machine->set_input_poll(front_input_poll_cb);
+    machine->set_input_state(front_input_state_cb);
+    machine->init();
+    for (unsigned port = 0; port < XEMU_LIBRETRO_NUM_PORTS; port++) {
+        if (front_port_set[port]) {
+            machine->set_controller_port_device(port, front_port_device[port]);
+        }
+    }
+
+    if (!machine->load(game_path, console)) {
+        registry_lock();
+        registry->driver[i] = NULL;
+        registry_unlock();
+        return false;
+    }
+
+    bound = machine;
+    bound_console = console;
+    char *msg = g_strdup_printf("Console %d: %s machine, %s", console,
+                                created ? "a new" :
+                                machine == &module_api ? "this module's" :
+                                "another module's",
+                                game_path ?: "no disc");
+    front_log(RETRO_LOG_WARN, msg);
+    g_free(msg);
+    return true;
+}
+
+static bool machine_load(const char *game_path, int console)
+{
     retro_thread = g_thread_self();
 
     if (game_loaded) {
-        /* Another instance of the frontend is using the machine */
-        show_message("xemu: only one Xbox can run at a time");
+        /* The registry keeps a second instance off a busy machine */
+        show_message("xemu: this console is already running");
         return false;
     }
 
@@ -1197,6 +1445,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
         g_mutex_unlock(&state_lock);
         xemu_libretro_audio_reset();
         game_loaded = true;
+        xemu_libretro_net_attach(environ_cb);
         return true;
     } else if (state != CORE_STOPPED) {
         show_message("xemu: the emulator failed to start earlier; restart "
@@ -1206,6 +1455,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
 
     setlocale(LC_NUMERIC, "C");
 
+    machine_console = console;
     if (!configure(game_path)) {
         return false;
     }
@@ -1230,6 +1480,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
     }
 
     game_loaded = true;
+    xemu_libretro_net_attach(environ_cb);
     return true;
 }
 
@@ -1242,11 +1493,29 @@ RETRO_API bool retro_load_game_special(unsigned type,
 
 RETRO_API void retro_unload_game(void)
 {
-    FORWARD_TO_PRIMARY(unload_game());
+    if (!bound) {
+        return;
+    }
+    bound->unload();
+
+    registry_lock();
+    if (registry->driver[bound_console - 1] == &module_api) {
+        registry->driver[bound_console - 1] = NULL;
+    }
+    registry_unlock();
+    bound = NULL;
+    bound_console = 0;
+}
+
+static void machine_unload(void)
+{
     if (!game_loaded) {
         return;
     }
     game_loaded = false;
+
+    /* Off the network before the machine stops answering it */
+    xemu_libretro_net_detach();
 
     /*
      * Park the machine. Stopping it also flushes the disk images, so wait
@@ -1350,7 +1619,13 @@ static void poll_input(void)
 
 RETRO_API void retro_run(void)
 {
-    FORWARD_TO_PRIMARY(run());
+    if (bound) {
+        bound->run();
+    }
+}
+
+static void machine_run(void)
+{
     retro_thread = g_thread_self();
 
     bool updated = false;

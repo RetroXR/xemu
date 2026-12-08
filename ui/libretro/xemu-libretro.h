@@ -67,6 +67,8 @@ void xemu_libretro_input_set_port_device(int port, bool connected,
 void xemu_libretro_input_set_memory_unit(int port, int slot, const char *path);
 void xemu_libretro_input_report_memory_units(void);
 void xemu_libretro_queue_message(int level, const char *msg);
+/* Only logged, from retro_run(): for a line the user need not see */
+void xemu_libretro_queue_log(int level, const char *msg);
 bool xemu_libretro_input_get_rumble(int port, uint16_t *left, uint16_t *right);
 
 /* Called on the core thread, with the BQL held (init is in xemu-input.h) */
@@ -95,6 +97,15 @@ bool xemu_libretro_video_render(XemuLibretroFrame *frame);
 
 void xemu_libretro_options_register(bool (*environ_cb)(unsigned cmd,
                                                         void *data));
+
+/*
+ * Ethernet: the console's network port on the frontend's link bus.
+ * init and finalize run on the core thread with the BQL held, after the
+ * machine is created; attach and detach on the frontend's thread.
+ */
+void xemu_libretro_net_init(void);
+void xemu_libretro_net_attach(bool (*environ_cb)(unsigned cmd, void *data));
+void xemu_libretro_net_detach(void);
 
 /* Messages for the user, shown from retro_run */
 void xemu_libretro_flush_messages(bool (*environ_cb)(unsigned cmd, void *data));

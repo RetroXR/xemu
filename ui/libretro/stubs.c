@@ -32,14 +32,16 @@ static GQueue msg_queue = G_QUEUE_INIT;
 
 typedef struct QueuedMessage {
     int level;
+    bool show;
     char *text;
 } QueuedMessage;
 
 /* Logged when flushed: only then is it safe to use the frontend's log */
-static void queue_message(int level, const char *msg)
+static void queue_entry(int level, bool show, const char *msg)
 {
     QueuedMessage *m = g_new(QueuedMessage, 1);
     m->level = level;
+    m->show = show;
     m->text = g_strdup(msg);
 
     g_mutex_lock(&msg_lock);
@@ -47,9 +49,19 @@ static void queue_message(int level, const char *msg)
     g_mutex_unlock(&msg_lock);
 }
 
+static void queue_message(int level, const char *msg)
+{
+    queue_entry(level, true, msg);
+}
+
 void xemu_libretro_queue_message(int level, const char *msg)
 {
     queue_message(level, msg);
+}
+
+void xemu_libretro_queue_log(int level, const char *msg)
+{
+    queue_entry(level, false, msg);
 }
 
 void xemu_queue_notification(const char *msg)
@@ -73,8 +85,10 @@ void xemu_libretro_flush_messages(bool (*environ_cb)(unsigned cmd, void *data))
         }
 
         xemu_libretro_log(msg->level, "%s\n", msg->text);
-        struct retro_message m = { msg->text, 300 };
-        environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &m);
+        if (msg->show) {
+            struct retro_message m = { msg->text, 300 };
+            environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &m);
+        }
         g_free(msg->text);
         g_free(msg);
     }

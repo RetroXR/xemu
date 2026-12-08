@@ -41,6 +41,11 @@
 #ifdef CONFIG_OPENGL
 #include <epoxy/gl.h>
 #include <SDL3/SDL.h>
+#ifdef _WIN32
+/* For SDL_RegisterApp; the core has no main() for it to take over */
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL_main.h>
+#endif
 #endif
 
 static unsigned max_width = 1920, max_height = 1080;
@@ -182,6 +187,19 @@ static bool init_blit(void)
 
 static bool init_gl(void)
 {
+#ifdef _WIN32
+    /*
+     * Every copy of the core links an SDL of its own, and each would register
+     * the same window class for the same executable: the second console's
+     * would fail. A class named after this module keeps them apart.
+     */
+    char *class_name = g_strdup_printf("xemu_libretro_%p", (void *)init_gl);
+    if (!SDL_RegisterApp(class_name, 0, NULL)) {
+        xemu_libretro_log(RETRO_LOG_WARN, "Failed to register window class "
+                          "%s: %s\n", class_name, SDL_GetError());
+    }
+    g_free(class_name);
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         xemu_libretro_log(RETRO_LOG_ERROR,
                           "Failed to initialize SDL video subsystem: %s\n",
