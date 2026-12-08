@@ -22,6 +22,8 @@
 #include "qemu/osdep.h"
 #include "qemu/fast-hash.h"
 #include "qemu/mstring.h"
+#include "qemu/timer.h"
+#include <glib/gstdio.h>
 
 #include "xemu-version.h"
 #include "ui/xemu-settings.h"
@@ -306,6 +308,55 @@ void pgraph_gl_shader_write_cache_reload_list(PGRAPHState *pg)
     qemu_event_set(&r->shader_cache_writeback_complete);
 }
 
+/*
+ * The list of shaders loaded at startup is otherwise written only as the
+ * machine shuts down, and a frontend that keeps the machine until its process
+ * exits never shuts it down: every run then compiled every shader again, and
+ * the game stalled the first time each one was drawn. So it is also written a
+ * little while after shaders were added to the cache, a few kB at a time.
+ */
+#define SHADER_LIST_WRITE_DELAY_NS (5 * NANOSECONDS_PER_SECOND)
+
+static void shader_update_reload_list(PGRAPHGLState *r)
+{
+    int64_t since = r->shader_list_dirty_since;
+    if (!since ||
+        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - since <
+            SHADER_LIST_WRITE_DELAY_NS) {
+        return;
+    }
+    r->shader_list_dirty_since = 0;
+
+    char *path = shader_get_lru_cache_path();
+    /* Machines in one process may share the folder: a name of its own */
+    char *tmp = g_strdup_printf("%s.%p.tmp", path, (void *)r);
+    FILE *f = qemu_fopen(tmp, "wb");
+    bool ok = f != NULL;
+    long entries = 0;
+    if (f) {
+        qemu_mutex_lock(&r->shader_cache_lock);
+        lru_visit_active(&r->shader_cache, shader_write_lru_list_entry_to_disk,
+                         f);
+        qemu_mutex_unlock(&r->shader_cache_lock);
+        entries = ftell(f) / (long)sizeof(uint64_t);
+        ok = fclose(f) == 0;
+    }
+    /* Removed first: a rename does not replace a file on Windows */
+    if (ok) {
+        g_remove(path);
+        ok = g_rename(tmp, path) == 0;
+    }
+    if (ok) {
+        fprintf(stderr, "nv2a: Shader list updated: %ld shaders\n", entries);
+    } else {
+        fprintf(stderr, "nv2a: Failed to update the shader list %s\n", path);
+        g_remove(tmp);
+        /* Tried again with the next shader */
+    }
+    g_free(tmp);
+    g_free(path);
+}
+
 bool pgraph_gl_shader_load_from_memory(ShaderBinding *binding)
 {
     ASSERT_NO_GL_ERROR();
@@ -508,6 +559,8 @@ static void *shader_reload_lru_from_disk(void *arg)
     while (fread(&hash, sizeof(uint64_t), 1, lru_shaders_list) == 1) {
         shader_load_from_disk(pg, hash);
     }
+    /* Left open, the list could not be replaced on Windows */
+    fclose(lru_shaders_list);
 
     return NULL;
 }
@@ -820,6 +873,10 @@ void pgraph_gl_bind_shaders(PGRAPHState *pg)
         generate_shaders(r, binding);
         if (g_config.perf.cache_shaders) {
             pgraph_gl_shader_cache_to_disk(binding);
+            if (!r->shader_list_dirty_since) {
+                r->shader_list_dirty_since =
+                    qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            }
         }
     }
     assert(binding->initialized);
@@ -827,6 +884,10 @@ void pgraph_gl_bind_shaders(PGRAPHState *pg)
     pg->program_data_dirty = false;
 
     qemu_mutex_unlock(&r->shader_cache_lock);
+
+    if (g_config.perf.cache_shaders) {
+        shader_update_reload_list(r);
+    }
 
     binding_changed = (r->shader_binding != old_binding);
     if (binding_changed) {

@@ -209,6 +209,8 @@ typedef struct PGRAPHGLState {
     QSIMPLEQ_HEAD(, QueryReport) report_queue;
 
     bool shader_cache_writeback_pending;
+    /* When a shader first reached the disk cache since the list was written */
+    int64_t shader_list_dirty_since;
     QemuEvent shader_cache_writeback_complete;
 
     struct s2t_rndr {
