@@ -75,9 +75,11 @@ export PKG_CONFIG_PATH=""
 
 meson_common=(--prefix "$prefix" --libdir lib --buildtype release
               --default-library static -Db_staticpic=true)
+# CMake 4 refuses a CMakeLists that asks for a CMake older than 3.5, as
+# libsamplerate 0.2.2 does; this has it configure such a dependency anyway
 cmake_common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix"
               -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-              -DBUILD_SHARED_LIBS=OFF)
+              -DBUILD_SHARED_LIBS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5)
 
 fetch() { # url dir
     if [ ! -d "$work/$2" ]; then
