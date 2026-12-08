@@ -25,9 +25,15 @@ void nv2a_init(PCIBus *bus, int devfn, MemoryRegion *ram);
 void nv2a_context_init(void);
 int nv2a_get_framebuffer_surface(void);
 /*
+ * Whether the frontend holds the framebuffer: after a call to
+ * nv2a_get_framebuffer_surface() that returned a texture, or that returned 0
+ * from a renderer that hands out pixels in its place. Release it only then.
+ */
+bool nv2a_holds_framebuffer(void);
+/*
  * For renderers that cannot hand out a GL texture: the display image as
- * XRGB8888, bottom row first like a GL texture. Valid between a call to
- * nv2a_get_framebuffer_surface() that returned 0 and the matching release.
+ * XRGB8888, bottom row first like a GL texture. Valid while the framebuffer
+ * is held after a call to nv2a_get_framebuffer_surface() that returned 0.
  */
 const uint8_t *nv2a_get_framebuffer_pixels(int *width, int *height,
                                            int *stride);

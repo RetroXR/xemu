@@ -404,11 +404,20 @@ int nv2a_get_framebuffer_surface(void)
     }
     qemu_mutex_unlock(&pg->renderer_lock);
 
-    if (!s) {
+    /*
+     * Held only for a surface, or for the pixels a renderer that has no
+     * texture to hand out gives in its place
+     */
+    if (!s && !pg->renderer->ops.get_framebuffer_pixels) {
         nv2a_release_framebuffer_surface();
     }
 
     return s;
+}
+
+bool nv2a_holds_framebuffer(void)
+{
+    return qatomic_read(&g_nv2a->pgraph.framebuffer_in_use);
 }
 
 const uint8_t *nv2a_get_framebuffer_pixels(int *width, int *height,

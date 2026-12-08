@@ -562,7 +562,7 @@ bool xemu_libretro_video_render(XemuLibretroFrame *frame)
         ok = render_gl_texture(tex, frame);
         path = "gl texture";
 #endif
-    } else {
+    } else if (nv2a_holds_framebuffer()) {
         int width, height, stride;
         const uint8_t *pixels =
             nv2a_get_framebuffer_pixels(&width, &height, &stride);
@@ -604,7 +604,10 @@ bool xemu_libretro_video_render(XemuLibretroFrame *frame)
             ok = true;
         }
     }
-    nv2a_release_framebuffer_surface();
+    /* nv2a lets go of it itself when it has neither surface nor pixels */
+    if (nv2a_holds_framebuffer()) {
+        nv2a_release_framebuffer_surface();
+    }
 
     if (!ok) {
         /* The guest is not rendering with the GPU */
