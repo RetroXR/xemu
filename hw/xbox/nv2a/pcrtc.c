@@ -20,6 +20,29 @@
  */
 
 #include "nv2a_int.h"
+#include "qemu/timer.h"
+
+/*
+ * When the guest last pointed the CRTC at a new frame, for a frontend that
+ * wants to know how evenly the game presents. Written by the vCPU thread only.
+ */
+#define FLIP_HISTORY 256
+static int64_t flip_times[FLIP_HISTORY];
+static unsigned int flip_count;
+
+unsigned int nv2a_get_flips(unsigned int since, int64_t *times,
+                            unsigned int max)
+{
+    unsigned int count = qatomic_load_acquire(&flip_count);
+    if (count - since > FLIP_HISTORY) {
+        since = count - FLIP_HISTORY;
+    }
+    unsigned int n = 0;
+    for (unsigned int i = since; i != count && n < max; i++) {
+        times[n++] = flip_times[i % FLIP_HISTORY];
+    }
+    return since + n;
+}
 
 uint64_t pcrtc_read(void *opaque, hwaddr addr, unsigned int size)
 {
@@ -65,6 +88,11 @@ void pcrtc_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     case NV_PCRTC_START:
         val &= 0x07FFFFFF;
         // assert(val < memory_region_size(d->vram));
+        if (val != d->pcrtc.start) {
+            flip_times[flip_count % FLIP_HISTORY] =
+                qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            qatomic_store_release(&flip_count, flip_count + 1);
+        }
         d->pcrtc.start = val;
 
         NV2A_DPRINTF("PCRTC_START - %x %x %x %x\n",

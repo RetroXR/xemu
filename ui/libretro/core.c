@@ -41,6 +41,7 @@
 #include "tcg/startup.h"
 #include "hw/xbox/smbus.h"
 #include "hw/xbox/nv2a/nv2a.h"
+#include "hw/xbox/nv2a/debug.h"
 #include "ui/xemu-input.h"
 #include "ui/xemu-settings.h"
 #include "xemu-version.h"
@@ -57,7 +58,14 @@
 #define BASE_WIDTH 640
 #define BASE_HEIGHT 480
 #define VBLANK_INTERVAL_NS 16666666LL
-#define FRAME_TIMEOUT_US 100000
+/*
+ * How long retro_run() waits for the core thread's frame. A frame takes a few
+ * ms (15 at most, measured with Halo); a longer wait only happens while the
+ * GPU emulation is busy (a level loading, a shader compiling), and blocking
+ * then holds the frontend's frame, its audio and the vblanks it drives. So it
+ * gives up after a little more than a frame and shows the last picture again.
+ */
+#define FRAME_TIMEOUT_US 20000
 #define START_TIMEOUT_US (60 * G_USEC_PER_SEC)
 #define AUDIO_FRAMES_PER_RUN 2048
 #define FRAME_RATE 60.0
@@ -232,18 +240,78 @@ static void delay_until(int64_t deadline_ns)
     }
 }
 
+/*
+ * One vblank for every retro_run(), posted as it returns, so that the game
+ * presents in step with the frontend. A vblank of its own clock beats against
+ * the frontend's: a 30 fps game's flip then lands now just before and now just
+ * after the frontend picks a frame up, and every so often a frame is shown for
+ * three frontend frames and the next for one, a judder twice a second. Posted
+ * at the end of retro_run(), the flip has a whole frame to land before the
+ * next one collects it. While the frontend is not calling, the clock below
+ * keeps the guest's vblanks coming.
+ */
+static GMutex vblank_lock;
+static GCond vblank_cond;
+static unsigned vblank_requests;
+/* Vblanks the core's clock gave while the frontend was not calling */
+static unsigned clock_vblanks;
+
+static void post_vblank(void)
+{
+    g_mutex_lock(&vblank_lock);
+    vblank_requests++;
+    g_cond_signal(&vblank_cond);
+    g_mutex_unlock(&vblank_lock);
+}
+
+/* True when the frontend asked for this vblank, false when the clock did */
+static bool wait_vblank(int64_t *next_vblank)
+{
+    g_mutex_lock(&vblank_lock);
+    /* Two intervals without a frame: the frontend has stopped calling */
+    int64_t deadline =
+        g_get_monotonic_time() + 2 * VBLANK_INTERVAL_NS / SCALE_US;
+    while (!vblank_requests && !qatomic_read(&qemu_exiting)) {
+        if (!g_cond_wait_until(&vblank_cond, &vblank_lock, deadline)) {
+            break;
+        }
+    }
+    bool driven = vblank_requests > 0;
+    if (driven) {
+        vblank_requests--;
+    }
+    g_mutex_unlock(&vblank_lock);
+
+    if (driven) {
+        *next_vblank = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        return true;
+    }
+
+    *next_vblank += VBLANK_INTERVAL_NS;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    if (now < *next_vblank) {
+        delay_until(*next_vblank);
+    } else if (now > *next_vblank + VBLANK_INTERVAL_NS) {
+        *next_vblank = now;
+    }
+    return false;
+}
+
 static void *vblank_thread_fn(void *opaque)
 {
     int64_t next_vblank = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    bool said = false;
 
     while (!qatomic_read(&qemu_exiting)) {
-        next_vblank += VBLANK_INTERVAL_NS;
-
-        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        if (now < next_vblank) {
-            delay_until(next_vblank);
-        } else if (now > next_vblank + VBLANK_INTERVAL_NS) {
-            next_vblank = now;
+        if (wait_vblank(&next_vblank)) {
+            if (!said) {
+                said = true;
+                xemu_libretro_queue_log(RETRO_LOG_WARN,
+                                        "[Pace] vblanks follow the frontend");
+            }
+        } else {
+            /* Counted, not logged: every pause of the frontend is one */
+            qatomic_inc(&clock_vblanks);
         }
 
         if (!qatomic_read(&qemu_exiting)) {
@@ -1617,6 +1685,156 @@ static void poll_input(void)
     }
 }
 
+/*
+ * How evenly the game presents, for XEMU_LIBRETRO_PACE: the intervals between
+ * the guest's flips, between new frames reaching the frontend, and between
+ * retro_run() calls, summarised every PACE_REPORT_US. A hitch is an interval
+ * over half as long again as the median.
+ */
+#define PACE_REPORT_US (10 * G_USEC_PER_SEC)
+#define PACE_MAX_SAMPLES 4096
+
+typedef struct PaceSeries {
+    int64_t last;
+    int n;
+    int64_t v[PACE_MAX_SAMPLES];
+} PaceSeries;
+
+static void pace_add(PaceSeries *p, int64_t t)
+{
+    if (p->last && p->n < PACE_MAX_SAMPLES) {
+        p->v[p->n++] = t - p->last;
+    }
+    p->last = t;
+}
+
+/* A duration rather than the time of an event */
+static void pace_value(PaceSeries *p, int64_t v)
+{
+    if (p->n < PACE_MAX_SAMPLES) {
+        p->v[p->n++] = v;
+    }
+}
+
+static int pace_cmp(const void *a, const void *b)
+{
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void pace_describe(GString *out, const char *name, PaceSeries *p)
+{
+    if (p->n < 2) {
+        g_string_append_printf(out, " %s: -", name);
+        p->n = 0;
+        return;
+    }
+    qsort(p->v, p->n, sizeof(p->v[0]), pace_cmp);
+    int64_t median = p->v[p->n / 2];
+    int hitches = 0;
+    for (int i = 0; i < p->n; i++) {
+        hitches += p->v[i] * 2 > median * 3;
+    }
+    g_string_append_printf(out, " %s: n=%d med=%.1f p99=%.1f max=%.1f ms "
+                           "hitches=%d", name, p->n, median / 1e6,
+                           p->v[p->n * 99 / 100] / 1e6, p->v[p->n - 1] / 1e6,
+                           hitches);
+    p->n = 0;
+}
+
+static uint64_t prof_total(enum NV2A_PROF_COUNTERS_ENUM cnt)
+{
+    return qatomic_read(&g_nv2a_stats.totals[cnt]);
+}
+
+static void pace_run(bool have_frame, int64_t wait_ns)
+{
+    static int enabled = -1;
+    static PaceSeries flips, frames, runs, waits;
+    static unsigned int flip_seen;
+    static int64_t next_report;
+    /* Shader compiles: in the window, and inside a frame that came late */
+    static uint64_t compiles_at_report, compiles_at_frame;
+    static int late_frames, late_with_compile;
+    /* What else the GPU did inside the late frames */
+    static uint64_t tex_at_frame, surf_at_frame, late_tex, late_surf;
+
+    if (enabled < 0) {
+        enabled = g_getenv("XEMU_LIBRETRO_PACE") != NULL;
+    }
+    if (!enabled) {
+        return;
+    }
+
+    int64_t now = g_get_monotonic_time() * 1000;
+    pace_add(&runs, now);
+    pace_value(&waits, wait_ns);
+    int64_t times[256];
+    unsigned int next = nv2a_get_flips(flip_seen, times, ARRAY_SIZE(times));
+    uint64_t compiles = prof_total(NV2A_PROF_SHADER_GEN) +
+                        prof_total(NV2A_PROF_PIPELINE_GEN);
+    uint64_t tex = prof_total(NV2A_PROF_TEX_UPLOAD);
+    uint64_t surf = prof_total(NV2A_PROF_SURF_CREATE) +
+                    prof_total(NV2A_PROF_SURF_DOWNLOAD) +
+                    prof_total(NV2A_PROF_SURF_UPLOAD);
+    /* A frame rendered after a flip this frontend has not been shown yet */
+    if (have_frame && next != flip_seen) {
+        if (frames.last && now - frames.last > 50 * SCALE_MS) {
+            late_frames++;
+            late_with_compile += compiles != compiles_at_frame;
+            late_tex += tex - tex_at_frame;
+            late_surf += surf - surf_at_frame;
+            /*
+             * One line each, on the process's clock, so that two consoles'
+             * stalls can be lined up: started together, or each its own
+             */
+            if (late_frames <= 20) {
+                xemu_libretro_log(RETRO_LOG_WARN,
+                                  "[Pace] console %d late frame %.0f ms "
+                                  "from %.3f to %.3f s: compiles +%" PRIu64
+                                  " textures +%" PRIu64 " surfaces +%" PRIu64
+                                  "\n", machine_console,
+                                  (now - frames.last) / 1e6,
+                                  frames.last / 1e9, now / 1e9,
+                                  compiles - compiles_at_frame,
+                                  tex - tex_at_frame, surf - surf_at_frame);
+            }
+        }
+        compiles_at_frame = compiles;
+        tex_at_frame = tex;
+        surf_at_frame = surf;
+        pace_add(&frames, now);
+    }
+    for (unsigned int i = 0; i < next - flip_seen; i++) {
+        pace_add(&flips, times[i]);
+    }
+    flip_seen = next;
+
+    if (now / 1000 >= next_report) {
+        if (next_report) {
+            GString *line = g_string_new("[Pace] console");
+            g_string_append_printf(line, " %d", machine_console);
+            pace_describe(line, "flips", &flips);
+            pace_describe(line, "frames", &frames);
+            pace_describe(line, "runs", &runs);
+            pace_describe(line, "waits", &waits);
+            g_string_append_printf(line, " compiles=%" PRIu64
+                                   " (in %d of %d frames over 50 ms;"
+                                   " their textures %" PRIu64 " surfaces %"
+                                   PRIu64 ") clock_vblanks=%u",
+                                   compiles - compiles_at_report,
+                                   late_with_compile, late_frames, late_tex,
+                                   late_surf, qatomic_xchg(&clock_vblanks, 0));
+            late_frames = late_with_compile = 0;
+            late_tex = late_surf = 0;
+            xemu_libretro_log(RETRO_LOG_WARN, "%s\n", line->str);
+            g_string_free(line, TRUE);
+        }
+        next_report = now / 1000 + PACE_REPORT_US;
+        compiles_at_report = compiles;
+    }
+}
+
 RETRO_API void retro_run(void)
 {
     if (bound) {
@@ -1641,12 +1859,13 @@ static void machine_run(void)
     XemuLibretroFrame f = { 0 };
     bool have_frame = false;
 
+    int64_t asked = g_get_monotonic_time();
     g_mutex_lock(&state_lock);
     if (frame_state == FRAME_IDLE) {
         frame_state = FRAME_REQUESTED;
         g_cond_broadcast(&state_cond);
     }
-    int64_t deadline = g_get_monotonic_time() + FRAME_TIMEOUT_US;
+    int64_t deadline = asked + FRAME_TIMEOUT_US;
     while (frame_state != FRAME_READY) {
         if (!g_cond_wait_until(&state_cond, &state_lock, deadline)) {
             break;
@@ -1658,6 +1877,7 @@ static void machine_run(void)
         frame_state = FRAME_IDLE;
     }
     g_mutex_unlock(&state_lock);
+    pace_run(have_frame, (g_get_monotonic_time() - asked) * 1000);
 
     /*
      * The core thread does not touch the frame buffer again before the next
@@ -1708,6 +1928,8 @@ static void machine_run(void)
     if (num_frames && audio_batch_cb) {
         audio_batch_cb(audio_buf, num_frames);
     }
+
+    post_vblank();
 }
 
 RETRO_API size_t retro_serialize_size(void)

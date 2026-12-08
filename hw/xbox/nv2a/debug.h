@@ -135,6 +135,8 @@ typedef struct NV2AStats {
         int counters[NV2A_PROF__COUNT];
     } frame_working, frame_history[NV2A_PROF_NUM_FRAMES];
     unsigned int frame_ptr;
+    /* Since the machine started, never reset: for a frontend's pacing report */
+    uint64_t totals[NV2A_PROF__COUNT];
 } NV2AStats;
 
 #ifdef __cplusplus
@@ -151,12 +153,14 @@ void nv2a_profile_flip_stall(void);
 static inline void nv2a_profile_inc_counter(enum NV2A_PROF_COUNTERS_ENUM cnt)
 {
     g_nv2a_stats.frame_working.counters[cnt] += 1;
+    g_nv2a_stats.totals[cnt] += 1;
 }
 
 static inline void nv2a_profile_add_counter(enum NV2A_PROF_COUNTERS_ENUM cnt,
                                             int value)
 {
     g_nv2a_stats.frame_working.counters[cnt] += value;
+    g_nv2a_stats.totals[cnt] += value;
 }
 
 #ifdef CONFIG_RENDERDOC

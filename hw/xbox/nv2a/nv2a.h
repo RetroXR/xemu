@@ -33,6 +33,12 @@ const uint8_t *nv2a_get_framebuffer_pixels(int *width, int *height,
                                            int *stride);
 /* Changes when the pixels do, under the same conditions */
 unsigned int nv2a_get_framebuffer_serial(void);
+/*
+ * The host times (QEMU_CLOCK_REALTIME ns) of the guest's flips from number
+ * @since on, at most @max of them; returns the number to ask from next.
+ */
+unsigned int nv2a_get_flips(unsigned int since, int64_t *times,
+                            unsigned int max);
 void nv2a_release_framebuffer_surface(void);
 void nv2a_set_surface_scale_factor(unsigned int scale);
 unsigned int nv2a_get_surface_scale_factor(void);

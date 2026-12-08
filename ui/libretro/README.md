@@ -105,6 +105,19 @@ again in the same process, so this is not a conventional core:
   states, no rewind, no run-ahead and no fast-forward. A frontend that answers
   `GET_CAN_DUPE` is given a `NULL` frame when the picture is the one it
   already has, which is every other frame of a game that draws 30 a second.
+- The guest's vblank follows `retro_run()`: each call posts one as it
+  returns, and the core's own 60 Hz clock takes over only while the frontend
+  is not calling (two intervals without one). A vblank of its own clock beat
+  against the frontend's: a 30 fps game's flip landed now just before and now
+  just after the frontend picked a frame up, a judder of a 50 ms frame and a
+  17 ms one twice a second. `retro_run()` waits at most 20 ms for its frame
+  (a frame takes a few) and shows the last one again rather than hold the
+  frontend, its audio and its vblanks while the GPU emulation is busy.
+- The OpenGL renderer's `shader_cache_list`, which names the compiled shaders
+  to load at start, is rewritten 5 s after shaders were added to the cache,
+  not only as the machine shuts down: a frontend that keeps the machine until
+  its process exits never shut it down, so every run compiled every shader
+  again, and the game stalled the first time each one was drawn.
 - All calls into QEMU are made from a "core thread" that plays the part of
   the main thread of `ui/xemu.c`. The frontend's thread only talks to it
   through the mailboxes in `core.c`, `input.c` and `audio.c`.
@@ -166,7 +179,13 @@ again in the same process, so this is not a conventional core:
 Set `XEMU_LIBRETRO_LOG=<file>` to send the core's stdout/stderr (QEMU's own
 messages do not go through the frontend's log interface) to a file, and
 `XEMU_LIBRETRO_DEBUG=1` for periodic notes about the video path and the
-renderer's counters. `XEMU_LIBRETRO_TRACE=<pattern>[,<pattern>...]` enables
+renderer's counters. `XEMU_LIBRETRO_PACE=1` logs, every 10 s at WARN, how
+evenly the game presents: the intervals between the guest's flips, between new
+frames reaching the frontend and between `retro_run()` calls, and how long
+each call waited for its frame (median, p99, max, and hitches over half as
+long again as the median), with the shader compiles in the window and in the
+frames that came over 50 ms late, and how many vblanks the core's own clock
+gave. `XEMU_LIBRETRO_TRACE=<pattern>[,<pattern>...]` enables
 QEMU trace events, e.g. `usb_msd_*,usb_desc_*` to watch a memory unit. Use
 patterns with a wildcard, the name of a single event has been seen to enable
 nothing, and set `XEMU_LIBRETRO_LOG` as well where the frontend has no console.
