@@ -453,8 +453,14 @@ static bool is_device_compatible(VkPhysicalDevice device)
     // FIXME: Check vram
 }
 
+/*
+ * The GPU the display's GL context runs on, which the image is shared with.
+ * Without that sharing (the libretro core, which may have no GL at all and
+ * no GL context current here) no device is preferred.
+ */
 static bool get_display_device_uuid(uint8_t *uuid)
 {
+#if HAVE_EXTERNAL_MEMORY
     GLint num_uuids = 0;
 
     if (epoxy_has_gl_extension("GL_EXT_memory_object")) {
@@ -466,6 +472,9 @@ static bool get_display_device_uuid(uint8_t *uuid)
     glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, uuid);
 
     return true;
+#else
+    return false;
+#endif
 }
 
 static bool is_display_device(VkPhysicalDevice device,
@@ -516,9 +525,11 @@ static bool select_physical_device(PGRAPHState *pg, const uint8_t *display_uuid,
     fprintf(stderr, "Available physical devices:\n");
     for (int i = 0; i < num_physical_devices; i++) {
         vkGetPhysicalDeviceProperties(devices[i], &r->device_props);
+        /* With no display device to match, the first compatible one */
         bool is_wanted =
-            force ? !strcmp(r->device_props.deviceName, forced_device) :
-                    is_display_device(devices[i], display_uuid);
+            force        ? !strcmp(r->device_props.deviceName, forced_device) :
+            display_uuid ? is_display_device(devices[i], display_uuid) :
+                           true;
         fprintf(stderr, "- %s%s\n", r->device_props.deviceName,
                 is_wanted ? " *" : "");
         if (is_wanted && r->physical_device == VK_NULL_HANDLE &&
