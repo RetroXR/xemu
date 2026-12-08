@@ -21,10 +21,14 @@
 #define HW_XBOX_NV2A_PGRAPH_NULL_RENDERER_H
 
 #include "qemu/osdep.h"
+#ifdef CONFIG_OPENGL
 #include <epoxy/gl.h>
+#endif
 
 struct PGRAPHNullState {
+#ifdef CONFIG_OPENGL
     GLuint blank_texture;
+#endif
 };
 
 #endif // HW_XBOX_NV2A_PGRAPH_NULL_RENDERER_H
