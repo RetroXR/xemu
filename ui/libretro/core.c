@@ -1758,6 +1758,12 @@ static void pace_run(bool have_frame, int64_t wait_ns)
     static int late_frames, late_with_compile;
     /* What else the GPU did inside the late frames */
     static uint64_t tex_at_frame, surf_at_frame, late_tex, late_surf;
+    /* The surface work by kind: create, download, upload, to a texture */
+    static const enum NV2A_PROF_COUNTERS_ENUM surf_kinds[] = {
+        NV2A_PROF_SURF_CREATE, NV2A_PROF_SURF_DOWNLOAD, NV2A_PROF_SURF_UPLOAD,
+        NV2A_PROF_SURF_TO_TEX,
+    };
+    static uint64_t kind_at_frame[ARRAY_SIZE(surf_kinds)];
 
     if (enabled < 0) {
         enabled = g_getenv("XEMU_LIBRETRO_PACE") != NULL;
@@ -1789,20 +1795,30 @@ static void pace_run(bool have_frame, int64_t wait_ns)
              * stalls can be lined up: started together, or each its own
              */
             if (late_frames <= 20) {
+                uint64_t k[ARRAY_SIZE(surf_kinds)];
+                for (int i = 0; i < ARRAY_SIZE(surf_kinds); i++) {
+                    k[i] = prof_total(surf_kinds[i]) - kind_at_frame[i];
+                }
                 xemu_libretro_log(RETRO_LOG_WARN,
                                   "[Pace] console %d late frame %.0f ms "
                                   "from %.3f to %.3f s: compiles +%" PRIu64
                                   " textures +%" PRIu64 " surfaces +%" PRIu64
-                                  "\n", machine_console,
+                                  " (created %" PRIu64 " downloaded %" PRIu64
+                                  " uploaded %" PRIu64 " to texture %" PRIu64
+                                  ")\n", machine_console,
                                   (now - frames.last) / 1e6,
                                   frames.last / 1e9, now / 1e9,
                                   compiles - compiles_at_frame,
-                                  tex - tex_at_frame, surf - surf_at_frame);
+                                  tex - tex_at_frame, surf - surf_at_frame,
+                                  k[0], k[1], k[2], k[3]);
             }
         }
         compiles_at_frame = compiles;
         tex_at_frame = tex;
         surf_at_frame = surf;
+        for (int i = 0; i < ARRAY_SIZE(surf_kinds); i++) {
+            kind_at_frame[i] = prof_total(surf_kinds[i]);
+        }
         pace_add(&frames, now);
     }
     for (unsigned int i = 0; i < next - flip_seen; i++) {
