@@ -164,7 +164,7 @@ again in the same process, so this is not a conventional core:
   generated for them, never copied, so each has a MAC address of its own.
 - The Ethernet port, on a frontend that offers the link interface
   (`RETRO_ENVIRONMENT_GET_LINK_INTERFACE`, libretro/RetroArch#19454, defined in
-  `libretro_link.h`): link port 0, protocol `ethernet`, one message per
+  `libretro.h`): link port 0, protocol `ethernet`, one message per
   Ethernet II frame, broadcast to every console on the bus, which is the wire
   the frontend's Dolphin and PCSX2 cores speak too. `net.c` puts a client on
   the NIC's hub. The machine runs in real time and is never held at a tick: it

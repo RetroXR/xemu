@@ -42,7 +42,7 @@
 #include "net/net.h"
 #include "net/hub.h"
 #include "xemu-libretro.h"
-#include "libretro_link.h"
+#include "libretro.h"
 
 /* The Xbox has no other link port, so its Ethernet port is the first */
 #define LINK_PORT 0
@@ -92,7 +92,7 @@ static ssize_t link_receive(NetClientState *nc, const uint8_t *buf,
     g_mutex_lock(&link_lock);
     if (handle) {
         uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        if (iface.send(handle, now, RETRO_LINK_BROADCAST, buf, size)) {
+        if (iface.send_msg(handle, now, RETRO_LINK_BROADCAST, buf, size)) {
             frames_sent++;
         }
     }
@@ -145,7 +145,7 @@ static void link_poll(void *opaque)
             uint64_t tick;
             unsigned from;
             size_t len = MAX_FRAME;
-            if (!iface.recv(handle, &tick, &from, rx_frames[n], &len)) {
+            if (!iface.recv_msg(handle, &tick, &from, rx_frames[n], &len)) {
                 break;
             }
             rx_lengths[n++] = len;
@@ -199,6 +199,7 @@ void xemu_libretro_net_init(void)
 void xemu_libretro_net_attach(bool (*environ_cb)(unsigned cmd, void *data))
 {
     struct retro_link_interface found = { 0 };
+    found.interface_version = RETRO_LINK_INTERFACE_VERSION;
     bool ok = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &found);
 
     g_mutex_lock(&link_lock);
