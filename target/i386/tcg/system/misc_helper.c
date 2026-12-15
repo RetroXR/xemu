@@ -567,6 +567,14 @@ void helper_xbox_spin(CPUX86State *env)
     static target_ulong last_regs[CPU_NB_REGS];
     static unsigned passes;
 
+    /*
+     * A deterministic machine's guest time is its instructions: a sleep of
+     * the host's would only make it slower
+     */
+    if (xemu_deterministic) {
+        return;
+    }
+
     if (memcmp(last_regs, env->regs, sizeof(last_regs))) {
         memcpy(last_regs, env->regs, sizeof(last_regs));
         passes = 0;
