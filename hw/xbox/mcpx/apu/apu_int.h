@@ -97,6 +97,9 @@ typedef struct MCPXAPUState {
     uint32_t regs[0x20000];
 
     int ep_frame_div;
+    /* Deterministic mode: frames from a QEMU_CLOCK_VIRTUAL timer */
+    QEMUTimer *det_timer;
+    uint64_t det_frame;
     int frame_work_acc_us;
     int frame_count;
     int64_t frame_count_time_us;

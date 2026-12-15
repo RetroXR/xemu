@@ -168,7 +168,7 @@ static void throttle_record_queue(MCPXAPUState *d, int queued_bytes)
 
 static void throttle(MCPXAPUState *d)
 {
-    if (d->ep_frame_div % 8) {
+    if (d->ep_frame_div % 8 || xemu_deterministic) {
         return;
     }
 
@@ -259,7 +259,8 @@ static void *mcpx_apu_frame_thread(void *arg)
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
     qemu_mutex_lock(&d->lock);
     while (!qatomic_read(&d->exiting)) {
-        if (d->pause_requested) {
+        /* Deterministic: the frames come from det_timer instead */
+        if (d->pause_requested || xemu_deterministic) {
             d->is_idle = true;
             qemu_cond_signal(&d->idle_cond);
             qemu_cond_wait(&d->cond, &d->lock);
@@ -301,6 +302,63 @@ static void *mcpx_apu_frame_thread(void *arg)
     qemu_mutex_unlock(&d->lock);
     return NULL;
 }
+
+/* The start of frame n, 32 samples at 48 kHz each: 2/3 ms */
+static int64_t det_frame_time(uint64_t n)
+{
+    return muldiv64(n, 2000000, 3);
+}
+
+/*
+ * Deterministic mode: one frame at each frame's instant of guest time, on the
+ * vCPU thread with the BQL held, as the frame thread would make it but with
+ * no host time in it.
+ */
+static void mcpx_apu_det_frame(void *opaque)
+{
+    MCPXAPUState *d = opaque;
+
+    qemu_mutex_lock(&d->lock);
+    if (!d->pause_requested) {
+        int xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
+                                NV_PAPU_SECTL_XCNTMODE);
+        uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
+        bool stopped = xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF ||
+                       (fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) ||
+                       (fectl & NV_PAPU_FECTL_FEMETHMODE_HALTED);
+        if (stopped || d->set_irq) {
+            update_irq(d);
+            d->set_irq = false;
+        }
+        if (!stopped) {
+            se_frame(d);
+        }
+    }
+    qemu_mutex_unlock(&d->lock);
+
+    d->det_frame++;
+    timer_mod(d->det_timer, det_frame_time(d->det_frame));
+}
+
+static bool mcpx_apu_det_needed(void *opaque)
+{
+    return xemu_deterministic;
+}
+
+static const VMStateDescription vmstate_mcpx_apu_det = {
+    .name = "mcpx-apu/det",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mcpx_apu_det_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(ep_frame_div, MCPXAPUState),
+        VMSTATE_UINT64(det_frame, MCPXAPUState),
+        VMSTATE_TIMER_PTR(det_timer, MCPXAPUState),
+        VMSTATE_BUFFER_UNSAFE(monitor.frame_buf, MCPXAPUState, 0,
+                              sizeof(((MCPXAPUState *)0)->monitor.frame_buf)),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static void mcpx_apu_wait_for_idle(MCPXAPUState *d)
 {
@@ -425,6 +483,11 @@ static void mcpx_apu_realize(PCIDevice *dev, Error **errp)
     }
 
     qemu_add_vm_change_state_handler(mcpx_apu_vm_state_change, d);
+    if (xemu_deterministic) {
+        d->det_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mcpx_apu_det_frame, d);
+        d->det_frame = 0;
+        timer_mod(d->det_timer, det_frame_time(0));
+    }
     qemu_thread_create(&d->apu_thread, "mcpx.apu_thread", mcpx_apu_frame_thread,
                        d, QEMU_THREAD_JOINABLE);
     mcpx_apu_wait_for_idle(d);
@@ -571,6 +634,10 @@ static const VMStateDescription vmstate_mcpx_apu = {
         VMSTATE_UINT8_ARRAY(vp.submix_headroom, MCPXAPUState, NUM_MIXBINS),
         VMSTATE_UINT64_ARRAY(vp.voice_locked, MCPXAPUState, 4),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_mcpx_apu_det,
+        NULL
     },
 };
 

@@ -1751,7 +1751,8 @@ voice_work_dispatch(MCPXAPUState *d,
             return;
         }
 
-        if (!any_queued_voice_locked(d)) {
+        /* Nothing a host thread does can unlock it in guest time */
+        if (xemu_deterministic || !any_queued_voice_locked(d)) {
             break;
         }
 
@@ -1789,6 +1790,10 @@ static void voice_work_init(MCPXAPUState *d)
     VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
 
     int num_workers = g_config.audio.vp.num_workers ?: SDL_GetNumLogicalCPUCores();
+    if (xemu_deterministic) {
+        /* Voices are summed in the order the workers finish */
+        num_workers = 1;
+    }
     vwd->num_workers = MAX(1, MIN(num_workers, MAX_VOICE_WORKERS));
     vwd->workers = g_malloc0_n(vwd->num_workers, sizeof(VoiceWorker));
     vwd->workers_should_exit = false;
