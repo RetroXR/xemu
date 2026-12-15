@@ -1023,11 +1023,33 @@ static int nvnet_post_load(void *opaque, int version_id)
 
     if (have_autoneg(s) && !(s->phy_regs[MII_BMSR] & MII_BMSR_AN_COMP)) {
         nc->link_down = false;
-        restart_autoneg(s);
+        /* A deterministic machine's state holds the negotiation's timer */
+        if (!xemu_deterministic) {
+            restart_autoneg(s);
+        }
     }
 
     return 0;
 }
+
+static bool nvnet_det_needed(void *opaque)
+{
+    return xemu_deterministic;
+}
+
+/* What a deterministic machine's state also holds: the PHY's timer */
+static const VMStateDescription vmstate_nvnet_det = {
+    .name = "nvnet/det",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvnet_det_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(autoneg_timer, NvNetState),
+        VMSTATE_UINT32(tx_dma_buf_offset, NvNetState),
+        VMSTATE_BUFFER(tx_dma_buf, NvNetState),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_nvnet = {
     .name = "nvnet",
@@ -1045,6 +1067,10 @@ static const VMStateDescription vmstate_nvnet = {
         VMSTATE_UNUSED(1),
         VMSTATE_END_OF_LIST()
         },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_nvnet_det,
+        NULL
+    },
     // clang-format on
 };
 

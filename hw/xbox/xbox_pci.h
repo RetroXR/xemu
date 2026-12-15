@@ -56,6 +56,8 @@ typedef struct XBOX_LPCState {
     MemoryRegion *rom_memory;
     int bootrom_size;
     uint8_t bootrom_data[512];
+    /* Whether the MCPX ROM is mapped, as a deterministic machine's state holds it */
+    bool det_mcpx_rom;
 } XBOX_LPCState;
 
 extern const VMStateDescription vmstate_xbox_pm;

@@ -32,6 +32,7 @@
 #include "qemu/timer.h"
 #include "exec/icount.h"
 #include "system/cpus.h"
+#include "migration/snapshot.h"
 #include "qapi/error.h"
 #include "qapi/qapi-commands-block.h"
 #include "block/accounting.h"
@@ -105,6 +106,9 @@ static bool det_mode;
 /* The guest time (QEMU_CLOCK_VIRTUAL ns) of the current frame edge */
 static int64_t frame_edge;
 static QEMUTimer *vblank_timer;
+static void drop_state_cache(void);
+/* The frontend has no picture of this machine's to repeat after a load */
+static bool no_dupe;
 
 typedef enum FrameState {
     FRAME_IDLE,
@@ -1058,7 +1062,7 @@ static bool configure(const char *game_path)
  * environment, the one thing all of the modules share.
  */
 #define REGISTRY_ENV_VAR "XEMU_LIBRETRO_MACHINES"
-#define REGISTRY_VERSION 1
+#define REGISTRY_VERSION 2
 
 typedef struct XemuLibretroApi {
     void (*set_environment)(retro_environment_t);
@@ -1074,6 +1078,9 @@ typedef struct XemuLibretroApi {
     bool (*load)(const char *game_path, int console);
     void (*unload)(void);
     void (*run)(void);
+    size_t (*serialize_size)(void);
+    bool (*serialize)(void *data, size_t size);
+    bool (*unserialize)(const void *data, size_t size);
 } XemuLibretroApi;
 
 typedef struct MachineRegistry {
@@ -1098,6 +1105,9 @@ static void machine_reset(void);
 static bool machine_load(const char *game_path, int console);
 static void machine_unload(void);
 static void machine_run(void);
+static size_t machine_serialize_size(void);
+static bool machine_serialize(void *data, size_t size);
+static bool machine_unserialize(const void *data, size_t size);
 
 /* This module's machine; its address also identifies the module */
 static const XemuLibretroApi module_api = {
@@ -1114,6 +1124,9 @@ static const XemuLibretroApi module_api = {
     machine_load,
     machine_unload,
     machine_run,
+    machine_serialize_size,
+    machine_serialize,
+    machine_unserialize,
 };
 
 static MachineRegistry own_registry;
@@ -1387,6 +1400,7 @@ static void machine_reset(void)
     cmd_reset = true;
     g_mutex_unlock(&state_lock);
     if (det_mode && game_loaded) {
+        drop_state_cache();
         process_commands();
     }
 }
@@ -1950,6 +1964,8 @@ static void det_run_span(void)
 {
     int64_t end = frame_edge + FRAME_SPAN_NS;
 
+    drop_state_cache();
+
     g_mutex_lock(&state_lock);
     bool pending = cmd_reset || cmd_sync_ports || cmd_scale || cmd_pause ||
                    cmd_resume || cmd_eject || cmd_load_disc;
@@ -2029,12 +2045,12 @@ static void machine_run(void)
             fill_geometry(&geom);
             environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geom);
         }
-        if (f.duplicate && can_dupe) {
+        if (f.duplicate && can_dupe && !no_dupe) {
             video_cb(NULL, f.width, f.height, 0);
         } else {
             video_cb(f.data, f.width, f.height, f.pitch);
         }
-    } else if (can_dupe) {
+    } else if (can_dupe && !no_dupe) {
         video_cb(NULL, geom_width, geom_height, 0);
     } else {
         static uint32_t *blank;
@@ -2055,6 +2071,7 @@ static void machine_run(void)
      */
     static int16_t audio_buf[AUDIO_FRAMES_PER_RUN * 2];
     static double audio_frames_owed;
+    no_dupe = false;
     if (det_mode) {
         /* All the APU made in this frame's span, and nothing else */
         size_t n;
@@ -2076,19 +2093,163 @@ static void machine_run(void)
     post_vblank();
 }
 
+/*
+ * Save states, in deterministic mode only: the machine as QEMU migrates it
+ * (RAM, devices, the guest's clock), taken at a frame edge with the vCPU
+ * parked, behind a header of the core's own.
+ */
+#define STATE_MAGIC 0x584c5253u /* "SRLX" */
+#define STATE_VERSION 1
+
+typedef struct StateHeader {
+    uint32_t magic;
+    uint32_t version;
+    int64_t frame_edge;
+    uint64_t machine_size;
+} StateHeader;
+
+/* The machine's state at this frame edge, until it runs on */
+static uint8_t *state_cache;
+static size_t state_cache_size;
+
+static void drop_state_cache(void)
+{
+    g_free(state_cache);
+    state_cache = NULL;
+    state_cache_size = 0;
+}
+
+static bool can_save_state(void)
+{
+    g_mutex_lock(&state_lock);
+    bool ok = det_mode && game_loaded && core_state == CORE_RUNNING;
+    g_mutex_unlock(&state_lock);
+    return ok;
+}
+
+static bool build_state_cache(void)
+{
+    if (state_cache) {
+        return true;
+    }
+
+    Error *err = NULL;
+    xemu_main_loop_lock();
+    RunState was = runstate_get();
+    vm_stop(RUN_STATE_SAVE_VM);
+    state_cache = qemu_save_state_to_buffer(&state_cache_size, &err);
+    if (state_cache) {
+        /*
+         * And load it straight back: the machine keeps state of the host's
+         * that no save holds (the GPU's caches and some of its registers'
+         * copies, the sound resamplers), and it runs on from a save exactly
+         * as from that save loaded only if it is, from here, that load.
+         */
+        Error *load_err = NULL;
+        vm_stop(RUN_STATE_RESTORE_VM);
+        if (!qemu_load_state_from_buffer(state_cache, state_cache_size,
+                                         &load_err)) {
+            xemu_libretro_log(RETRO_LOG_ERROR, "Could not load the state "
+                              "just saved: %s\n", error_get_pretty(load_err));
+            error_free(load_err);
+        }
+        no_dupe = true;
+    }
+    vm_resume(was);
+    xemu_main_loop_unlock();
+
+    if (!state_cache) {
+        xemu_libretro_log(RETRO_LOG_ERROR, "Could not save the state: %s\n",
+                          error_get_pretty(err));
+        error_free(err);
+        return false;
+    }
+    return true;
+}
+
+static size_t state_size(void)
+{
+    return sizeof(StateHeader) + state_cache_size;
+}
+
+static size_t machine_serialize_size(void)
+{
+    if (!can_save_state() || !build_state_cache()) {
+        return 0;
+    }
+    return state_size();
+}
+
+static bool machine_serialize(void *data, size_t size)
+{
+    if (!can_save_state() || !build_state_cache() || size < state_size()) {
+        return false;
+    }
+
+    StateHeader h = {
+        .magic = STATE_MAGIC,
+        .version = STATE_VERSION,
+        .frame_edge = frame_edge,
+        .machine_size = state_cache_size,
+    };
+    uint8_t *p = data;
+    memcpy(p, &h, sizeof(h));
+    memcpy(p + sizeof(h), state_cache, state_cache_size);
+    memset(p + state_size(), 0, size - state_size());
+    return true;
+}
+
+static bool machine_unserialize(const void *data, size_t size)
+{
+    StateHeader h;
+    if (!can_save_state() || size < sizeof(h)) {
+        return false;
+    }
+    memcpy(&h, data, sizeof(h));
+    if (h.magic != STATE_MAGIC || h.version != STATE_VERSION ||
+        h.machine_size > size - sizeof(h)) {
+        xemu_libretro_log(RETRO_LOG_ERROR, "Not a state of this core\n");
+        return false;
+    }
+
+    drop_state_cache();
+    Error *err = NULL;
+    xemu_main_loop_lock();
+    vm_stop(RUN_STATE_RESTORE_VM);
+    bool ok = qemu_load_state_from_buffer((const uint8_t *)data + sizeof(h),
+                                          h.machine_size, &err);
+    if (ok) {
+        frame_edge = h.frame_edge;
+        /* The vCPU goes no further than the edge the state was saved at */
+        icount_set_run_limit(frame_edge);
+        timer_mod(vblank_timer, frame_edge + FRAME_SPAN_NS);
+    }
+    vm_resume(RUN_STATE_RUNNING);
+    xemu_main_loop_unlock();
+    xemu_libretro_audio_reset();
+    no_dupe = true;
+
+    if (!ok) {
+        xemu_libretro_log(RETRO_LOG_ERROR, "Could not load the state: %s\n",
+                          error_get_pretty(err));
+        error_free(err);
+    }
+    return ok;
+}
+
 RETRO_API size_t retro_serialize_size(void)
 {
-    return 0;
+    return bound ? bound->serialize_size() : 0;
 }
 
 RETRO_API bool retro_serialize(void *data, size_t size)
 {
-    return false;
+    return bound ? bound->serialize(data, size) : false;
 }
 
 RETRO_API bool retro_unserialize(const void *data, size_t size)
 {
-    return false;
+    return bound ? bound->unserialize(data, size) : false;
 }
 
 RETRO_API void retro_cheat_reset(void)

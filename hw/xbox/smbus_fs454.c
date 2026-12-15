@@ -29,6 +29,7 @@
 #include "hw/i2c/smbus_slave.h"
 #include "smbus.h"
 #include "qapi/error.h"
+#include "migration/vmstate.h"
 
 #define TYPE_SMBUS_fs454 "smbus-fs454"
 #define SMBUS_fs454(obj) OBJECT_CHECK(SMBusfs454Device, (obj), TYPE_SMBUS_fs454)
@@ -85,12 +86,26 @@ static void smbus_fs454_realize(DeviceState *dev, Error **errp)
     cx->cmd = 0;
 }
 
+/* Kept over a reset by the device, so a save state holds it */
+static const VMStateDescription vmstate_smbus_fs454 = {
+    .name = "smbus-fs454",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SMBUS_DEVICE(smbusdev, SMBusfs454Device),
+        VMSTATE_UINT8_ARRAY(registers, SMBusfs454Device, 256),
+        VMSTATE_UINT8(cmd, SMBusfs454Device),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void smbus_fs454_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     SMBusDeviceClass *sc = SMBUS_DEVICE_CLASS(klass);
 
     dc->realize = smbus_fs454_realize;
+    dc->vmsd = &vmstate_smbus_fs454;
     sc->quick_cmd = smbus_fs454_quick_cmd;
     sc->receive_byte = smbus_fs454_receive_byte;
     sc->write_data = smbus_fs454_write_data;

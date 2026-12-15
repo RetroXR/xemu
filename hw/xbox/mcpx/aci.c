@@ -68,6 +68,44 @@ static void mcpx_aci_realize(PCIDevice *dev, Error **errp)
     ac97_common_init(&d->ac97, &d->dev, pci_get_address_space(&d->dev));
 }
 
+static bool mcpx_aci_det_needed(void *opaque)
+{
+    return xemu_deterministic;
+}
+
+static int mcpx_aci_det_post_load(void *opaque, int version_id)
+{
+    MCPXACIState *d = opaque;
+    /* As loaded: the common code clears what this state holds */
+    uint32_t last_samp = d->ac97.last_samp;
+    int bup_flag = d->ac97.bup_flag;
+    ac97_common_post_load(&d->ac97);
+    d->ac97.last_samp = last_samp;
+    d->ac97.bup_flag = bup_flag;
+    return 0;
+}
+
+/* The AC'97 controller's registers, which a deterministic machine's state holds */
+static const VMStateDescription vmstate_mcpx_aci_det = {
+    .name = "mcpx-aci/det",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mcpx_aci_det_needed,
+    .post_load = mcpx_aci_det_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(ac97.glob_cnt, MCPXACIState),
+        VMSTATE_UINT32(ac97.glob_sta, MCPXACIState),
+        VMSTATE_UINT32(ac97.cas, MCPXACIState),
+        VMSTATE_BUFFER_UNSAFE(ac97.bm_regs, MCPXACIState, 0,
+                              sizeof(((MCPXACIState *)0)->ac97.bm_regs)),
+        VMSTATE_BUFFER(ac97.mixer_data, MCPXACIState),
+        VMSTATE_UINT32(ac97.last_samp, MCPXACIState),
+        VMSTATE_INT32(ac97.bup_flag, MCPXACIState),
+        VMSTATE_TIMER_PTR(ac97.det_timer, MCPXACIState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_mcpx_aci = {
     .name = "mcpx-aci",
     .version_id = 1,
@@ -76,6 +114,10 @@ static const VMStateDescription vmstate_mcpx_aci = {
         VMSTATE_PCI_DEVICE(dev, MCPXACIState),
         // FIXME
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_mcpx_aci_det,
+        NULL
     },
 };
 

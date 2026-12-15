@@ -420,6 +420,51 @@ static void xbox_send_gpe(AcpiDeviceIf *adev, AcpiEventStatusBits ev)
     acpi_send_gpe_event(&s->pm.acpi_regs, s->pm.irq, ev);
 }
 
+static MemoryRegion *xbox_lpc_mcpx_rom(XBOX_LPCState *s)
+{
+    MemoryRegion *subregion;
+    QTAILQ_FOREACH(subregion, &s->rom_memory->subregions, subregions_link) {
+        if (subregion->name && !strcmp(subregion->name, "xbox.mcpx")) {
+            return subregion;
+        }
+    }
+    return NULL;
+}
+
+static bool xbox_lpc_det_needed(void *opaque)
+{
+    return xemu_deterministic;
+}
+
+static int xbox_lpc_det_pre_save(void *opaque)
+{
+    XBOX_LPCState *s = opaque;
+    MemoryRegion *rom = xbox_lpc_mcpx_rom(s);
+    s->det_mcpx_rom = rom && rom->enabled;
+    return 0;
+}
+
+static int xbox_lpc_det_post_load(void *opaque, int version_id)
+{
+    XBOX_LPCState *s = opaque;
+    xbox_lpc_enable_mcpx_rom(PCI_DEVICE(s), s->det_mcpx_rom);
+    return 0;
+}
+
+/* Whether the MCPX ROM is mapped, which a load would otherwise leave mapped */
+static const VMStateDescription vmstate_xbox_lpc_det = {
+    .name = "xbox-lpc/det",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = xbox_lpc_det_needed,
+    .pre_save = xbox_lpc_det_pre_save,
+    .post_load = xbox_lpc_det_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(det_mcpx_rom, XBOX_LPCState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_xbox_lpc = {
     .name = "xbox-lpc",
     .version_id = 1,
@@ -428,6 +473,10 @@ static const VMStateDescription vmstate_xbox_lpc = {
         VMSTATE_PCI_DEVICE(dev, XBOX_LPCState),
         VMSTATE_STRUCT(pm, XBOX_LPCState, 0, vmstate_xbox_pm, XBOX_PMRegs),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_xbox_lpc_det,
+        NULL
     },
 };
 

@@ -1796,6 +1796,9 @@ void qemu_savevm_state_cleanup(void)
     }
 }
 
+/* Set while saving to memory: no xemu snapshot data in front of the state */
+static bool savevm_bare;
+
 static int qemu_savevm_state(QEMUFile *f, Error **errp)
 {
     int ret;
@@ -1814,7 +1817,9 @@ static int qemu_savevm_state(QEMUFile *f, Error **errp)
     ms->to_dst_file = f;
 
 #ifdef XBOX
-    xemu_snapshots_save_extra_data(f);
+    if (!savevm_bare) {
+        xemu_snapshots_save_extra_data(f);
+    }
 #endif
 
     qemu_savevm_state_header(f);
@@ -1823,7 +1828,12 @@ static int qemu_savevm_state(QEMUFile *f, Error **errp)
         goto cleanup;
     }
 
-    while (qemu_file_get_error(f) == 0) {
+    /*
+     * The iterations end on the host's clock, and their number shows in the
+     * stream: one saving to memory leaves everything to the final pass, so
+     * that the same machine always gives the same bytes
+     */
+    while (!savevm_bare && qemu_file_get_error(f) == 0) {
         if (qemu_savevm_state_iterate(f, false) > 0) {
             break;
         }
@@ -1853,6 +1863,57 @@ cleanup:
     ms->to_dst_file = NULL;
 
     return ret;
+}
+
+uint8_t *qemu_save_state_to_buffer(size_t *size, Error **errp)
+{
+    QIOChannelBuffer *bioc = qio_channel_buffer_new(64 << 20);
+    QEMUFile *f = qemu_file_new_output(QIO_CHANNEL(bioc));
+    uint8_t *data = NULL;
+
+    global_state_store_running();
+    bdrv_drain_all_begin();
+    savevm_bare = true;
+    int ret = qemu_savevm_state(f, errp);
+    savevm_bare = false;
+    if (ret == 0) {
+        ret = qemu_fflush(f);
+        if (ret < 0) {
+            error_setg_errno(errp, -ret, "Error while writing VM state");
+        }
+    }
+    if (ret == 0) {
+        *size = bioc->usage;
+        data = g_memdup2(bioc->data, bioc->usage);
+    }
+    qemu_fclose(f);
+    bdrv_drain_all_end();
+    return data;
+}
+
+bool qemu_load_state_from_buffer(const uint8_t *data, size_t size,
+                                 Error **errp)
+{
+    MigrationIncomingState *mis = migration_incoming_get_current();
+    QIOChannelBuffer *bioc = qio_channel_buffer_new(size);
+    memcpy(bioc->data, data, size);
+    bioc->usage = size;
+    QEMUFile *f = qemu_file_new_input(QIO_CHANNEL(bioc));
+    int ret;
+
+    bdrv_drain_all_begin();
+    qemu_system_reset(SHUTDOWN_CAUSE_SNAPSHOT_LOAD);
+    mis->from_src_file = f;
+    if (!yank_register_instance(MIGRATION_YANK_INSTANCE, errp)) {
+        ret = -EINVAL;
+        qemu_fclose(f);
+        mis->from_src_file = NULL;
+    } else {
+        ret = qemu_loadvm_state(f, errp);
+        migration_incoming_state_destroy();
+    }
+    bdrv_drain_all_end();
+    return ret == 0;
 }
 
 void qemu_savevm_live_state(QEMUFile *f)

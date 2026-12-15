@@ -31,6 +31,7 @@
 #include "hw/i2c/smbus_slave.h"
 #include "qemu/config-file.h"
 #include "qapi/error.h"
+#include "migration/vmstate.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
 #include "system/system.h"
@@ -292,12 +293,31 @@ static void smbus_smc_realize(DeviceState *dev, Error **errp)
     xbox_smc_update_tray_state();
 }
 
+/* Kept over a reset by the device, so a save state holds it */
+static const VMStateDescription vmstate_smbus_smc = {
+    .name = "smbus-xbox-smc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SMBUS_DEVICE(smbusdev, SMBusSMCDevice),
+        VMSTATE_INT32(version_string_index, SMBusSMCDevice),
+        VMSTATE_UINT8(cmd, SMBusSMCDevice),
+        VMSTATE_UINT8(traystate_reg, SMBusSMCDevice),
+        VMSTATE_UINT8(avpack_reg, SMBusSMCDevice),
+        VMSTATE_UINT8(intstatus_reg, SMBusSMCDevice),
+        VMSTATE_UINT8(scratch_reg, SMBusSMCDevice),
+        VMSTATE_UINT8(error_reg, SMBusSMCDevice),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void smbus_smc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     SMBusDeviceClass *sc = SMBUS_DEVICE_CLASS(klass);
 
     dc->realize = smbus_smc_realize;
+    dc->vmsd = &vmstate_smbus_smc;
     sc->quick_cmd = smc_quick_cmd;
     sc->receive_byte = smc_receive_byte;
     sc->write_data = smc_write_data;

@@ -460,6 +460,21 @@ static int ide_bmdma_pre_save(void *opaque)
     BMDMAState *bm = opaque;
     uint8_t abused_bits = BM_MIGRATION_COMPAT_STATUS_BITS;
 
+    if (xemu_deterministic) {
+        /*
+         * A DMA set up and not started is saved as it is, not as a request
+         * to retry: saving changes nothing of the machine's, and a load
+         * needs no restart, which would come at a moment of the host's.
+         */
+        bm->migration_dma_cb = ide_dma_cb_kind(bm->dma_cb);
+        bm->migration_retry_unit = bm->bus->retry_unit;
+        bm->migration_retry_sector_num = bm->bus->retry_sector_num;
+        bm->migration_retry_nsector = bm->bus->retry_nsector;
+        bm->migration_compat_status =
+            (bm->status & ~abused_bits) | (bm->bus->error_status & abused_bits);
+        return 0;
+    }
+
     if (!(bm->status & BM_STATUS_DMAING) && bm->dma_cb) {
         bm->bus->error_status =
             ide_dma_cmd_to_retry(bmdma_active_if(bm)->dma_cmd);
@@ -485,7 +500,11 @@ static int ide_bmdma_post_load(void *opaque, int version_id)
         bm->status = bm->migration_compat_status & ~abused_bits;
         bm->bus->error_status |= bm->migration_compat_status & abused_bits;
     }
-    if (bm->bus->error_status) {
+    if (xemu_deterministic) {
+        bm->dma_cb = ide_dma_cb_of_kind(bm->migration_dma_cb);
+    }
+    /* Deterministic: idle too, so that a state saved after a load is the same */
+    if (bm->bus->error_status || xemu_deterministic) {
         bm->bus->retry_sector_num = bm->migration_retry_sector_num;
         bm->bus->retry_nsector = bm->migration_retry_nsector;
         bm->bus->retry_unit = bm->migration_retry_unit;
@@ -519,6 +538,22 @@ static const VMStateDescription vmstate_bmdma_status = {
     }
 };
 
+static bool ide_bmdma_dma_cb_needed(void *opaque)
+{
+    return xemu_deterministic;
+}
+
+static const VMStateDescription vmstate_bmdma_dma_cb = {
+    .name = "ide bmdma/dma_cb",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ide_bmdma_dma_cb_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(migration_dma_cb, BMDMAState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_bmdma = {
     .name = "ide bmdma",
     .version_id = 3,
@@ -536,6 +571,7 @@ static const VMStateDescription vmstate_bmdma = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_bmdma_current,
         &vmstate_bmdma_status,
+        &vmstate_bmdma_dma_cb,
         NULL
     }
 };
@@ -548,7 +584,9 @@ static int ide_pci_post_load(void *opaque, int version_id)
     for(i = 0; i < 2; i++) {
         /* current versions always store 0/1, but older version
            stored bigger values. We only need last bit */
-        d->bmdma[i].migration_retry_unit &= 1;
+        if (!xemu_deterministic) {
+            d->bmdma[i].migration_retry_unit &= 1;
+        }
         ide_bmdma_post_load(&d->bmdma[i], -1);
     }
 

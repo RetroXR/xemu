@@ -69,11 +69,16 @@ struct AC97LinkState {
     int invalid_freq[LAST_INDEX];
     uint8_t silence[128];
     int bup_flag;
+    /* Deterministic machines: playback in guest time */
+    QEMUTimer *det_timer;
 };
 
 void ac97_common_init (AC97LinkState *s,
                        PCIDevice *pci_dev,
                        AddressSpace *as);
+
+/* After a load of the fields below: the mixer and the voices set up again */
+void ac97_common_post_load(AC97LinkState *s);
 
 extern const MemoryRegionOps ac97_io_nam_ops;
 extern const MemoryRegionOps ac97_io_nabm_ops;

@@ -930,7 +930,8 @@ static int write_audio(AC97LinkState *s, AC97BusMasterRegs *r,
         int copied;
         to_copy = MIN(temp, sizeof(tmpbuf));
         dma_memory_read(s->as, addr, tmpbuf, to_copy, MEMTXATTRS_UNSPECIFIED);
-        copied = AUD_write(s->voice_po, tmpbuf, to_copy);
+        copied = xemu_deterministic ? to_copy :
+                 AUD_write(s->voice_po, tmpbuf, to_copy);
         dolog("write_audio max=%x to_copy=%x copied=%x",
               max, to_copy, copied);
         if (!copied) {
@@ -974,7 +975,8 @@ static void write_bup(AC97LinkState *s, int elapsed)
     while (elapsed) {
         int temp = MIN(elapsed, sizeof(s->silence));
         while (temp) {
-            int copied = AUD_write(s->voice_po, s->silence, temp);
+            int copied = xemu_deterministic ? temp :
+                         AUD_write(s->voice_po, s->silence, temp);
             if (!copied) {
                 return;
             }
@@ -1121,7 +1123,25 @@ static void mc_callback(void *opaque, int avail)
 
 static void po_callback(void *opaque, int free)
 {
+    if (xemu_deterministic) {
+        /* Taken by det_timer instead */
+        return;
+    }
     transfer_audio(opaque, PO_INDEX, free);
+}
+
+/* 1 ms of 48 kHz 16-bit stereo */
+#define DET_PERIOD_NS 1000000
+#define DET_BYTES_PER_PERIOD (48000 * 4 / 1000)
+
+static void ac97_det_timer(void *opaque)
+{
+    AC97LinkState *s = opaque;
+    if (s->bm_regs[PO_INDEX].cr & CR_RPBM) {
+        transfer_audio(s, PO_INDEX, DET_BYTES_PER_PERIOD);
+    }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    timer_mod(s->det_timer, (now / DET_PERIOD_NS + 1) * DET_PERIOD_NS);
 }
 
 static const VMStateDescription vmstate_ac97_bm_regs = {
@@ -1164,6 +1184,11 @@ static int ac97_post_load(void *opaque, int version_id)
     s->bup_flag = 0;
     s->last_samp = 0;
     return 0;
+}
+
+void ac97_common_post_load(AC97LinkState *s)
+{
+    ac97_post_load(s, 3);
 }
 
 static bool is_version_2(void *opaque, int version_id)
@@ -1315,6 +1340,10 @@ void ac97_common_init(AC97LinkState *s, PCIDevice *pci_dev, AddressSpace *as)
 
   AUD_backend_check (&s->audio_be, &error_fatal);
   ac97_on_reset(s);
+  if (xemu_deterministic) {
+      s->det_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ac97_det_timer, s);
+      timer_mod(s->det_timer, DET_PERIOD_NS);
+  }
 }
 
 static void ac97_on_device_reset(DeviceState *dev)

@@ -398,6 +398,10 @@ int64_t ide_get_sector(IDEState *s);
 void ide_set_sector(IDEState *s, int64_t sector_num);
 
 void ide_start_dma(IDEState *s, BlockCompletionFunc *cb);
+/* A DMA callback as a number a state can hold, and back: 0 is none */
+uint8_t ide_dma_cb_kind(BlockCompletionFunc *cb);
+BlockCompletionFunc *ide_dma_cb_of_kind(uint8_t kind);
+BlockCompletionFunc *ide_atapi_dma_cb(void);
 void ide_dma_buf_commit(IDEState *s, uint32_t tx_bytes);
 void ide_dma_error(IDEState *s);
 void ide_abort_command(IDEState *s);

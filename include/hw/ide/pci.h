@@ -35,6 +35,8 @@ typedef struct BMDMAState {
     uint8_t migration_retry_unit;
     int64_t migration_retry_sector_num;
     uint32_t migration_retry_nsector;
+    /* Deterministic machines: which dma_cb is set, see ide_dma_cb_kind() */
+    uint8_t migration_dma_cb;
 
     struct PCIIDEState *pci_dev;
 } BMDMAState;

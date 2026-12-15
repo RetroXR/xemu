@@ -29,6 +29,7 @@
 #include "hw/i2c/smbus_slave.h"
 #include "smbus.h"
 #include "qapi/error.h"
+#include "migration/vmstate.h"
 
 #define TYPE_SMBUS_ADM1032 "smbus-adm1032"
 #define SMBUS_ADM1032(obj) OBJECT_CHECK(SMBusADM1032Device, (obj), TYPE_SMBUS_ADM1032)
@@ -88,12 +89,25 @@ static void smbus_adm1032_realize(DeviceState *dev, Error **errp)
     cx->cmd = 0;
 }
 
+/* Kept over a reset by the device, so a save state holds it */
+static const VMStateDescription vmstate_smbus_adm1032 = {
+    .name = "smbus-adm1032",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SMBUS_DEVICE(smbusdev, SMBusADM1032Device),
+        VMSTATE_UINT8(cmd, SMBusADM1032Device),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void smbus_adm1032_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     SMBusDeviceClass *sc = SMBUS_DEVICE_CLASS(klass);
 
     dc->realize = smbus_adm1032_realize;
+    dc->vmsd = &vmstate_smbus_adm1032;
     sc->quick_cmd = smbus_adm1032_quick_cmd;
     sc->receive_byte = smbus_adm1032_receive_byte;
     sc->write_data = smbus_adm1032_write_data;

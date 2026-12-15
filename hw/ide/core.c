@@ -1014,6 +1014,16 @@ static void ide_sector_start_dma(IDEState *s, enum ide_dma_cmd dma_cmd)
     ide_start_dma(s, ide_dma_cb);
 }
 
+uint8_t ide_dma_cb_kind(BlockCompletionFunc *cb)
+{
+    return !cb ? 0 : cb == ide_dma_cb ? 1 : cb == ide_atapi_dma_cb() ? 2 : 0;
+}
+
+BlockCompletionFunc *ide_dma_cb_of_kind(uint8_t kind)
+{
+    return kind == 1 ? ide_dma_cb : kind == 2 ? ide_atapi_dma_cb() : NULL;
+}
+
 void ide_start_dma(IDEState *s, BlockCompletionFunc *cb)
 {
     s->io_buffer_index = 0;

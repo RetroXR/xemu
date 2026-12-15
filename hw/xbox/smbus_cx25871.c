@@ -29,6 +29,7 @@
 #include "hw/i2c/smbus_slave.h"
 #include "smbus.h"
 #include "qapi/error.h"
+#include "migration/vmstate.h"
 
 #define TYPE_SMBUS_CX25871 "smbus-cx25871"
 #define SMBUS_CX25871(obj) OBJECT_CHECK(SMBusCX25871Device, (obj), TYPE_SMBUS_CX25871)
@@ -85,12 +86,26 @@ static void smbus_cx25871_realize(DeviceState *dev, Error **errp)
     cx->cmd = 0;
 }
 
+/* Kept over a reset by the device, so a save state holds it */
+static const VMStateDescription vmstate_smbus_cx25871 = {
+    .name = "smbus-cx25871",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SMBUS_DEVICE(smbusdev, SMBusCX25871Device),
+        VMSTATE_UINT8_ARRAY(registers, SMBusCX25871Device, 256),
+        VMSTATE_UINT8(cmd, SMBusCX25871Device),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void smbus_cx25871_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     SMBusDeviceClass *sc = SMBUS_DEVICE_CLASS(klass);
 
     dc->realize = smbus_cx25871_realize;
+    dc->vmsd = &vmstate_smbus_cx25871;
     sc->quick_cmd = smbus_cx25871_quick_cmd;
     sc->receive_byte = smbus_cx25871_receive_byte;
     sc->write_data = smbus_cx25871_write_data;

@@ -35,6 +35,23 @@ bool save_snapshot(const char *name, bool overwrite,
                    Error **errp);
 
 /**
+ * qemu_save_state_to_buffer: Save the machine's state to memory, as a
+ * snapshot saves it but with no disk involved. The VM must be stopped.
+ * @size: receives the size of the state
+ * @errp: pointer to error object
+ * Return the state, for g_free(), or %NULL on failure.
+ */
+uint8_t *qemu_save_state_to_buffer(size_t *size, Error **errp);
+
+/**
+ * qemu_load_state_from_buffer: Reset the machine and load a state that
+ * qemu_save_state_to_buffer() made. The VM must be stopped.
+ * On success, return %true.
+ */
+bool qemu_load_state_from_buffer(const uint8_t *data, size_t size,
+                                 Error **errp);
+
+/**
  * load_snapshot: Load an internal snapshot.
  * @name: name of internal snapshot
  * @vmstate: blockdev node name to load VM state from

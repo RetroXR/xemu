@@ -345,13 +345,72 @@ static bool mcpx_apu_det_needed(void *opaque)
     return xemu_deterministic;
 }
 
+/*
+ * The voice processor keeps state of the host's between frames: each voice's
+ * filters and resampler, and the HRTF entries. The filters and entries go
+ * into the state; the resamplers (libsamplerate's) cannot, so a save resets
+ * them as a load does, and a machine runs on from a save as it runs from
+ * that save loaded.
+ */
+static int mcpx_apu_det_pre_save(void *opaque)
+{
+    MCPXAPUState *d = opaque;
+
+    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+        MCPXAPUVoiceFilter *f = &d->vp.filters[v];
+        for (int i = 0; i < 2; i++) {
+            sv_filter *s = &f->svf[i];
+            float *out[] = { NULL, &s->l, &s->h, &s->b, &s->n, &s->p };
+            memcpy(d->det_filters[v].svf[i], s, sizeof(d->det_filters[v].svf[i]));
+            d->det_filters[v].svf_op[i] = 0;
+            for (int k = 1; k < ARRAY_SIZE(out); k++) {
+                if (s->op == out[k]) {
+                    d->det_filters[v].svf_op[i] = k;
+                }
+            }
+        }
+        d->det_filters[v].hrtf = f->hrtf;
+        if (f->resampler) {
+            src_reset(f->resampler);
+        }
+    }
+    return 0;
+}
+
+static int mcpx_apu_det_post_load(void *opaque, int version_id)
+{
+    MCPXAPUState *d = opaque;
+
+    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+        MCPXAPUVoiceFilter *f = &d->vp.filters[v];
+        for (int i = 0; i < 2; i++) {
+            sv_filter *s = &f->svf[i];
+            float *out[] = { NULL, &s->l, &s->h, &s->b, &s->n, &s->p };
+            memcpy(s, d->det_filters[v].svf[i], sizeof(d->det_filters[v].svf[i]));
+            int k = d->det_filters[v].svf_op[i];
+            s->op = k > 0 && k < ARRAY_SIZE(out) ? out[k] : NULL;
+        }
+        f->hrtf = d->det_filters[v].hrtf;
+        if (f->resampler) {
+            src_reset(f->resampler);
+        }
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_mcpx_apu_det = {
     .name = "mcpx-apu/det",
     .version_id = 1,
     .minimum_version_id = 1,
     .needed = mcpx_apu_det_needed,
+    .pre_save = mcpx_apu_det_pre_save,
+    .post_load = mcpx_apu_det_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_INT32(ep_frame_div, MCPXAPUState),
+        VMSTATE_BUFFER_UNSAFE(det_filters, MCPXAPUState, 0,
+                              sizeof(((MCPXAPUState *)0)->det_filters)),
+        VMSTATE_BUFFER_UNSAFE(vp.hrtf, MCPXAPUState, 0,
+                              sizeof(((MCPXAPUState *)0)->vp.hrtf)),
         VMSTATE_UINT64(det_frame, MCPXAPUState),
         VMSTATE_TIMER_PTR(det_timer, MCPXAPUState),
         VMSTATE_BUFFER_UNSAFE(monitor.frame_buf, MCPXAPUState, 0,

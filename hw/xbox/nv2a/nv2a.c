@@ -404,6 +404,23 @@ static void nv2a_vm_state_change(void *opaque, bool running, RunState state)
         bql_unlock();
         pgraph_pre_savevm_wait(d);
         bql_lock();
+        if (xemu_deterministic) {
+            /*
+             * Drop the renderer's caches, as loading a state does, so that
+             * the machine runs on from a save as it does from that save
+             * loaded. Dirty surfaces are in RAM already.
+             */
+            qemu_event_reset(&d->pgraph.flush_complete);
+            qatomic_set(&d->pgraph.flush_pending, true);
+            qemu_mutex_lock(&d->pfifo.lock);
+            pfifo_kick(d);
+            qemu_mutex_unlock(&d->pfifo.lock);
+            bql_unlock();
+            qemu_event_wait(&d->pgraph.flush_complete);
+            bql_lock();
+            /* and what the GPU has of RAM is read again, as after a load */
+            memory_region_set_dirty(d->vram, 0, memory_region_size(d->vram));
+        }
         nv2a_lock_fifo(d);
     } else if (state == RUN_STATE_RESTORE_VM) {
         nv2a_lock_fifo(d);
@@ -448,9 +465,99 @@ static int nv2a_post_load(void *opaque, int version_id)
     }
     d->pgraph.vsh_carry_cache_dirty = true;
     qatomic_set(&d->pgraph.flush_pending, true);
+    /* Nothing the renderer had of RAM is current */
+    memory_region_set_dirty(d->vram, 0, memory_region_size(d->vram));
     nv2a_unlock_fifo(d);
     return 0;
 }
+
+/*
+ * Deterministic machines: the rest of PGRAPH that methods set and draws use,
+ * so that a machine runs on from a save exactly as from that save loaded.
+ */
+static bool nv2a_det_needed(void *opaque)
+{
+    return xemu_deterministic;
+}
+
+static int nv2a_det_pre_save(void *opaque)
+{
+    NV2AState *d = opaque;
+    for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) {
+        VertexAttribute *a = &d->pgraph.vertex_attributes[i];
+        d->det_vattr[i].offset = a->offset;
+        d->det_vattr[i].inline_array_offset = a->inline_array_offset;
+        memcpy(d->det_vattr[i].inline_value, a->inline_value,
+               sizeof(a->inline_value));
+        d->det_vattr[i].format = a->format;
+        d->det_vattr[i].size = a->size;
+        d->det_vattr[i].count = a->count;
+        d->det_vattr[i].stride = a->stride;
+        d->det_vattr[i].dma_select = a->dma_select;
+        d->det_vattr[i].needs_conversion = a->needs_conversion;
+    }
+    return 0;
+}
+
+static int nv2a_det_post_load(void *opaque, int version_id)
+{
+    NV2AState *d = opaque;
+    for (int i = 0; i < NV2A_VERTEXSHADER_ATTRIBUTES; i++) {
+        VertexAttribute *a = &d->pgraph.vertex_attributes[i];
+        a->offset = d->det_vattr[i].offset;
+        a->inline_array_offset = d->det_vattr[i].inline_array_offset;
+        memcpy(a->inline_value, d->det_vattr[i].inline_value,
+               sizeof(a->inline_value));
+        a->format = d->det_vattr[i].format;
+        a->size = d->det_vattr[i].size;
+        a->count = d->det_vattr[i].count;
+        a->stride = d->det_vattr[i].stride;
+        a->dma_select = d->det_vattr[i].dma_select;
+        a->needs_conversion = d->det_vattr[i].needs_conversion;
+        a->inline_buffer_populated = false;
+    }
+    return 0;
+}
+
+#define DET_BUF(f) \
+    VMSTATE_BUFFER_UNSAFE(f, NV2AState, 0, sizeof(((NV2AState *)0)->f))
+
+static const VMStateDescription vmstate_nv2a_det = {
+    .name = "nv2a/det",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nv2a_det_needed,
+    .pre_save = nv2a_det_pre_save,
+    .post_load = nv2a_det_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(pgraph.kelvin.object_instance, NV2AState),
+        VMSTATE_UINT64(pgraph.beta.object_instance, NV2AState),
+        VMSTATE_UINT32(pgraph.beta.beta, NV2AState),
+        VMSTATE_BOOL_ARRAY(pgraph.texture_dirty, NV2AState, NV2A_MAX_TEXTURES),
+        VMSTATE_BOOL_ARRAY(pgraph.texture_matrix_enable, NV2AState,
+                           NV2A_MAX_TEXTURES),
+        VMSTATE_BOOL(pgraph.zpass_pixel_count_enable, NV2AState),
+        VMSTATE_BOOL(pgraph.program_data_dirty, NV2AState),
+        DET_BUF(pgraph.light_infinite_half_vector),
+        DET_BUF(pgraph.light_infinite_direction),
+        DET_BUF(pgraph.light_local_position),
+        DET_BUF(pgraph.light_local_attenuation),
+        DET_BUF(pgraph.specular_params),
+        DET_BUF(pgraph.specular_params_back),
+        DET_BUF(pgraph.point_params),
+        DET_BUF(det_vattr),
+        VMSTATE_UINT16(pgraph.compressed_attrs, NV2AState),
+        VMSTATE_UINT16(pgraph.uniform_attrs, NV2AState),
+        VMSTATE_UINT16(pgraph.swizzle_attrs, NV2AState),
+        VMSTATE_UINT32(pgraph.draw_arrays_min_start, NV2AState),
+        VMSTATE_BOOL(pgraph.draw_arrays_prevent_connect, NV2AState),
+        VMSTATE_BOOL(pgraph.clearing, NV2AState),
+        VMSTATE_UINT32(pcrtc.raster, NV2AState),
+        DET_BUF(pgraph.surface_binding_dim),
+        DET_BUF(pgraph.regs_dirty),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 const VMStateDescription vmstate_nv2a_pgraph_vertex_attributes = {
     .name = "nv2a/pgraph/vertex-attr",
@@ -590,6 +697,10 @@ static const VMStateDescription vmstate_nv2a = {
         VMSTATE_BUFFER_UNSAFE(pgraph.vsh_carry_fog, NV2AState, 5,
                               sizeof(((PGRAPHState *)0)->vsh_carry_fog)),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_nv2a_det,
+        NULL
     },
 };
 

@@ -36,6 +36,11 @@
 
 static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret);
 
+BlockCompletionFunc *ide_atapi_dma_cb(void)
+{
+    return ide_atapi_cmd_read_dma_cb;
+}
+
 static void padstr8(uint8_t *buf, int buf_size, const char *src)
 {
     int i;

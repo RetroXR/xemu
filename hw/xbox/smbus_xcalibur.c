@@ -29,6 +29,7 @@
 #include "hw/i2c/smbus_slave.h"
 #include "smbus.h"
 #include "qapi/error.h"
+#include "migration/vmstate.h"
 
 #define TYPE_SMBUS_xcalibur "smbus-xcalibur"
 #define SMBUS_xcalibur(obj) OBJECT_CHECK(SMBusxcaliburDevice, (obj), TYPE_SMBUS_xcalibur)
@@ -85,12 +86,26 @@ static void smbus_xcalibur_realize(DeviceState *dev, Error **errp)
     cx->cmd = 0;
 }
 
+/* Kept over a reset by the device, so a save state holds it */
+static const VMStateDescription vmstate_smbus_xcalibur = {
+    .name = "smbus-xcalibur",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SMBUS_DEVICE(smbusdev, SMBusxcaliburDevice),
+        VMSTATE_UINT8_ARRAY(registers, SMBusxcaliburDevice, 256),
+        VMSTATE_UINT8(cmd, SMBusxcaliburDevice),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void smbus_xcalibur_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     SMBusDeviceClass *sc = SMBUS_DEVICE_CLASS(klass);
 
     dc->realize = smbus_xcalibur_realize;
+    dc->vmsd = &vmstate_smbus_xcalibur;
     sc->quick_cmd = smbus_xcalibur_quick_cmd;
     sc->receive_byte = smbus_xcalibur_receive_byte;
     sc->write_data = smbus_xcalibur_write_data;

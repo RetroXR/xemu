@@ -79,6 +79,15 @@ typedef struct NV2AState {
     GraphicHwOps hw_ops;
     QEMUTimer *vblank_timer;
 
+    /* PGRAPH's vertex attributes, as a deterministic machine's state holds them */
+    struct {
+        uint64_t offset;
+        uint32_t inline_array_offset;
+        float inline_value[4];
+        uint32_t format, size, count, stride;
+        uint8_t dma_select, needs_conversion;
+    } det_vattr[NV2A_VERTEXSHADER_ATTRIBUTES];
+
     MemoryRegion *vram;
     MemoryRegion vram_pci;
     uint8_t *vram_ptr;

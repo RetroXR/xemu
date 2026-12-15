@@ -100,6 +100,12 @@ typedef struct MCPXAPUState {
     /* Deterministic mode: frames from a QEMU_CLOCK_VIRTUAL timer */
     QEMUTimer *det_timer;
     uint64_t det_frame;
+    /* The voices' filter state, as a state holds it */
+    struct {
+        float svf[2][8];
+        int32_t svf_op[2];
+        HrtfFilter hrtf;
+    } det_filters[MCPX_HW_MAX_VOICES];
     int frame_work_acc_us;
     int frame_count;
     int64_t frame_count_time_us;
