@@ -42,6 +42,7 @@ block_ss.add(files(
 ), zstd, zlib)
 
 system_ss.add(when: 'CONFIG_TCG', if_true: files('blkreplay.c'))
+system_ss.add(files('xemu-cow.c'))
 system_ss.add(files('block-ram-registrar.c'))
 
 if get_option('qcow1').allowed()

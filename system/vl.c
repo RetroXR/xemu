@@ -3066,6 +3066,16 @@ void qemu_init(int argc, char **argv)
         } else {
             fake_argv[fake_argc++] = strdup("-drive");
             char *escaped_hdd_path = strdup_double_commas(hdd_path);
+            if (xemu_deterministic) {
+                /*
+                 * What the guest writes stays in memory and goes into the
+                 * machine's save states; the image is only read
+                 */
+                fake_argv[fake_argc++] = g_strdup_printf(
+                    "index=0,media=disk,driver=xemu-cow,"
+                    "image.driver=qcow2,image.file.filename=%s,locked=on",
+                    escaped_hdd_path);
+            } else
             fake_argv[fake_argc++] = g_strdup_printf("index=0,media=disk,file=%s%s",
                 escaped_hdd_path,
                 strlen(escaped_hdd_path) > 0 ? ",locked=on" : "");
