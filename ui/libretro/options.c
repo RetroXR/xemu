@@ -97,16 +97,15 @@ static struct retro_core_option_v2_definition definitions[] = {
         "xemu_deterministic",
         "System > Deterministic Timing",
         "Deterministic Timing",
-        "Run the machine in step with the frontend: every frame is 1/60 s of "
-        "the console's time, counted in instructions, and the GPU and sound "
-        "keep to that time, so that a run repeats exactly. Save states, "
-        "rewind and the Ethernet link need it. Disabled, the machine runs in "
-        "real time on its own, as standalone xemu does, which is faster on a "
-        "slow host." RESTART,
+        "Link play, save states and rewind need this on. It runs the machine "
+        "in step with the frontend: every frame is 1/60 s of the console's "
+        "time, counted in instructions, and the GPU and sound keep to that "
+        "time, so that a run repeats exactly. It is slower. Off, the machine "
+        "runs in real time on its own, as standalone xemu does." RESTART,
         NULL,
         "system",
         { { "enabled", NULL }, { "disabled", NULL }, { NULL, NULL } },
-        "enabled",
+        "disabled",
     },
     {
         "xemu_hard_fpu",

@@ -95,7 +95,7 @@ Content is an XISO image. Starting without content boots the dashboard.
 
 ## How it works
 
-With **Deterministic Timing** (`xemu_deterministic`, on by default, read when
+With **Deterministic Timing** (`xemu_deterministic`, off by default, read when
 the machine is created) the machine runs in step with the frontend:
 
 - QEMU counts instructions (`-icount shift=1,sleep=off`): the guest's clock

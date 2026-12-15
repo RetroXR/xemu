@@ -365,8 +365,9 @@ void xemu_libretro_net_attach(bool (*environ_cb)(unsigned cmd, void *data),
     }
     iface = found;
     if (!deterministic) {
-        xemu_libretro_log(RETRO_LOG_WARN, "[Ethernet] the network port needs "
-                          "Deterministic Timing; it stays unplugged\n");
+        xemu_libretro_log(RETRO_LOG_WARN, "[Ethernet] link play needs "
+                          "System > Deterministic Timing on (it takes a "
+                          "restart); the network port stays unplugged\n");
         return;
     }
 

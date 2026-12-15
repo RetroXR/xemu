@@ -1614,7 +1614,7 @@ static bool machine_load(const char *game_path, int console)
     if (!configure(game_path)) {
         return false;
     }
-    det_mode = variable_is("xemu_deterministic", "enabled", true);
+    det_mode = variable_is("xemu_deterministic", "enabled", false);
     if (det_mode) {
         /*
          * The host's FPU keeps x87 registers in its own form, so that one
