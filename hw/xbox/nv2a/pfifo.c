@@ -91,12 +91,38 @@ void pfifo_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     pfifo_kick(d);
 
     qemu_mutex_unlock(&d->pfifo.lock);
+
+    pfifo_sync(d);
 }
 
 void pfifo_kick(NV2AState *d)
 {
     d->pfifo.fifo_kick = true;
     qemu_cond_broadcast(&d->pfifo.fifo_cond);
+}
+
+/*
+ * After a register write of the guest's, on the vCPU thread with the BQL held
+ * and no lock of nv2a's. When the machine runs deterministically, the FIFO
+ * does all it can before the guest runs on: the GPU is infinitely fast in
+ * guest time, and what the guest sees of it depends on nothing of the host.
+ */
+void pfifo_sync(NV2AState *d)
+{
+    if (!xemu_deterministic) {
+        return;
+    }
+
+    /* Brings the clock up to this instruction, for PTIMER reads on the FIFO */
+    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    bql_unlock();
+    qemu_mutex_lock(&d->pfifo.lock);
+    while (d->pfifo.fifo_kick || !d->pfifo.fifo_waiting) {
+        qemu_cond_wait(&d->pfifo.fifo_idle_cond, &d->pfifo.lock);
+    }
+    qemu_mutex_unlock(&d->pfifo.lock);
+    bql_lock();
 }
 
 static bool can_fifo_access(NV2AState *d) {
@@ -474,10 +500,12 @@ void *pfifo_thread(void *arg)
         pgraph_process_pending_reports(d);
 
         if (!d->pfifo.fifo_kick) {
+            d->pfifo.fifo_waiting = true;
             qemu_cond_broadcast(&d->pfifo.fifo_idle_cond);
 
             // Both the pusher and puller are waiting for some action
             qemu_cond_wait(&d->pfifo.fifo_cond, &d->pfifo.lock);
+            d->pfifo.fifo_waiting = false;
         }
 
         if (d->exiting) {
