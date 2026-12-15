@@ -52,6 +52,15 @@ qemu_coroutine_switch(Coroutine *from_, Coroutine *to_,
     CoroutineWin32 *from = DO_UPCAST(CoroutineWin32, base, from_);
     CoroutineWin32 *to = DO_UPCAST(CoroutineWin32, base, to_);
 
+    /*
+     * A host that runs its own fibers on this thread (a libretro frontend
+     * that runs each core on one) may enter coroutines from any of them:
+     * come back to the fiber that entered, not the one that first did.
+     */
+    if (from == get_ptr_leader()) {
+        from->fiber = GetCurrentFiber();
+    }
+
     set_current(to_);
 
     to->action = action;
@@ -96,7 +105,9 @@ Coroutine *qemu_coroutine_self(void)
 
         current = &leader->base;
         set_current(current);
-        leader->fiber = ConvertThreadToFiber(NULL);
+        /* The thread may be a fiber already, its host's */
+        leader->fiber = IsThreadAFiber() ? GetCurrentFiber()
+                                         : ConvertThreadToFiber(NULL);
     }
     return current;
 }
