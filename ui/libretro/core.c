@@ -43,6 +43,7 @@
 #include "system/system.h"
 #include "tcg/startup.h"
 #include "hw/xbox/smbus.h"
+#include "hw/xbox/eeprom_generation.h"
 #include "hw/xbox/nv2a/nv2a.h"
 #include "hw/xbox/nv2a/debug.h"
 #include "ui/xemu-input.h"
@@ -1606,6 +1607,10 @@ static bool machine_load(const char *game_path, int console)
          * the guest has emptied holds what the host left there
          */
         g_config.perf.hard_fpu = false;
+    }
+    if (det_mode) {
+        /* An EEPROM generated for this console is the same in every run */
+        xbox_eeprom_seed = 0x58424f58 + machine_console;
     }
 
     core_state = CORE_STARTING;

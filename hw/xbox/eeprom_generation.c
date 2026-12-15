@@ -90,21 +90,39 @@ static void xbox_sha1_compute(SHA1Context *ctx, XboxEEPROMVersion ver,
     sha1_result(ctx, hash);
 }
 
+uint32_t xbox_eeprom_seed;
+
+static void eeprom_random_bytes(GRand *rand, uint8_t *buf, size_t len)
+{
+    if (!rand) {
+        qcrypto_random_bytes(buf, len, &error_fatal);
+        return;
+    }
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = g_rand_int(rand);
+    }
+}
+
 bool xbox_eeprom_generate(const char *file, XboxEEPROMVersion ver) {
     XboxEEPROM e;
     memset(&e, 0, sizeof(e));
+    GRand *rand = xbox_eeprom_seed ? g_rand_new_with_seed(xbox_eeprom_seed)
+                                   : NULL;
 
     // set default North American and NTSC-M region settings
     e.region = cpu_to_le32(1);
     e.video_standard = cpu_to_le32(0x00400100);
 
     // randomize hardware information
-    qcrypto_random_bytes(e.confounder, sizeof(e.confounder), &error_fatal);
-    qcrypto_random_bytes(e.hdd_key, sizeof(e.hdd_key), &error_fatal);
-    qcrypto_random_bytes(e.online_key, sizeof(e.online_key), &error_fatal);
+    eeprom_random_bytes(rand, e.confounder, sizeof(e.confounder));
+    eeprom_random_bytes(rand, e.hdd_key, sizeof(e.hdd_key));
+    eeprom_random_bytes(rand, e.online_key, sizeof(e.online_key));
     memcpy(e.mac, "\x00\x50\xF2", 3);
-    qcrypto_random_bytes(e.mac + 3, sizeof(e.mac) - 3, &error_fatal);
-    qcrypto_random_bytes(e.serial, sizeof(e.serial), &error_fatal);
+    eeprom_random_bytes(rand, e.mac + 3, sizeof(e.mac) - 3);
+    eeprom_random_bytes(rand, e.serial, sizeof(e.serial));
+    if (rand) {
+        g_rand_free(rand);
+    }
     for (int i = 0; i < sizeof(e.serial); i++) {
         e.serial[i] = '0' + (e.serial[i] % 10);
     }

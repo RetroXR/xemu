@@ -56,5 +56,12 @@ typedef enum {
 
 bool xbox_eeprom_generate(const char *file, XboxEEPROMVersion ver);
 
+/*
+ * Nonzero: the bytes xbox_eeprom_generate() randomizes come from this seed,
+ * so that a machine generated afresh is the same every time (and each seed
+ * gives a MAC address of its own).
+ */
+extern uint32_t xbox_eeprom_seed;
+
 #endif
 
