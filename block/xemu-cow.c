@@ -67,34 +67,91 @@ static Sector *get_sector(BDRVXemuCowState *s, uint64_t index)
     return sec;
 }
 
-static gboolean save_one(gpointer key, gpointer value, gpointer opaque)
+/*
+ * In a state: the count, then every sector's index (be64), in index order,
+ * then their data in that order: two buffers, however many sectors there are
+ */
+typedef struct Flat {
+    uint64_t *index;
+    uint8_t *data;
+    size_t n;
+} Flat;
+
+static gboolean flatten_one(gpointer key, gpointer value, gpointer opaque)
 {
-    QEMUFile *f = opaque;
+    Flat *flat = opaque;
     Sector *sec = value;
-    qemu_put_be64(f, sec->index);
-    qemu_put_buffer(f, sec->data, SECTOR);
+    flat->index[flat->n] = cpu_to_be64(sec->index);
+    memcpy(flat->data + flat->n * SECTOR, sec->data, SECTOR);
+    flat->n++;
     return FALSE;
 }
 
 static void xemu_cow_save_state(QEMUFile *f, void *opaque)
 {
     BDRVXemuCowState *s = opaque;
-    qemu_put_be64(f, g_tree_nnodes(s->sectors));
-    g_tree_foreach(s->sectors, save_one, f);
+    size_t count = g_tree_nnodes(s->sectors);
+    Flat flat = {
+        .index = g_new(uint64_t, count),
+        .data = g_malloc(count * SECTOR),
+    };
+
+    g_tree_foreach(s->sectors, flatten_one, &flat);
+    qemu_put_be64(f, count);
+    qemu_put_buffer(f, (uint8_t *)flat.index, count * sizeof(uint64_t));
+    qemu_put_buffer(f, flat.data, count * SECTOR);
+    g_free(flat.index);
+    g_free(flat.data);
+}
+
+typedef struct Compare {
+    const uint64_t *index;
+    const uint8_t *data;
+    size_t n;
+    bool same;
+} Compare;
+
+static gboolean compare_one(gpointer key, gpointer value, gpointer opaque)
+{
+    Compare *c = opaque;
+    Sector *sec = value;
+    if (be64_to_cpu(c->index[c->n]) != sec->index ||
+        memcmp(c->data + c->n * SECTOR, sec->data, SECTOR)) {
+        c->same = false;
+        return TRUE;
+    }
+    c->n++;
+    return FALSE;
 }
 
 static int xemu_cow_load_state(QEMUFile *f, void *opaque, int version_id)
 {
     BDRVXemuCowState *s = opaque;
     uint64_t count = qemu_get_be64(f);
-
-    g_tree_remove_all(s->sectors);
-    for (uint64_t i = 0; i < count; i++) {
-        Sector *sec = g_new(Sector, 1);
-        sec->index = qemu_get_be64(f);
-        qemu_get_buffer(f, sec->data, SECTOR);
-        g_tree_insert(s->sectors, sec, sec);
+    if (count > (1ULL << 40) / SECTOR) {
+        return -EINVAL;
     }
+    uint64_t *index = g_new(uint64_t, count);
+    uint8_t *data = g_malloc(count * SECTOR);
+    qemu_get_buffer(f, (uint8_t *)index, count * sizeof(uint64_t));
+    qemu_get_buffer(f, data, count * SECTOR);
+
+    /* What a save loaded straight back finds: nothing to do */
+    Compare c = { index, data, 0, count == g_tree_nnodes(s->sectors) };
+    if (c.same) {
+        g_tree_foreach(s->sectors, compare_one, &c);
+    }
+    if (!c.same) {
+        g_tree_remove_all(s->sectors);
+        for (uint64_t i = 0; i < count; i++) {
+            Sector *sec = g_new(Sector, 1);
+            sec->index = be64_to_cpu(index[i]);
+            memcpy(sec->data, data + i * SECTOR, SECTOR);
+            g_tree_insert(s->sectors, sec, sec);
+        }
+    }
+    g_free(index);
+    g_free(data);
     return qemu_file_get_error(f);
 }
 

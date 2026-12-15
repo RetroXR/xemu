@@ -1867,7 +1867,16 @@ cleanup:
 
 uint8_t *qemu_save_state_to_buffer(size_t *size, Error **errp)
 {
-    QIOChannelBuffer *bioc = qio_channel_buffer_new(64 << 20);
+    /*
+     * The channel grows its buffer to the exact size of each write, so make
+     * room for the whole state at once: half as much again as the last one
+     * took. Not cleared, since all of it that counts is written.
+     */
+    static size_t last_size;
+    size_t capacity = MAX((size_t)64 << 20, last_size + last_size / 2);
+    QIOChannelBuffer *bioc = qio_channel_buffer_new(0);
+    bioc->data = g_malloc(capacity);
+    bioc->capacity = capacity;
     QEMUFile *f = qemu_file_new_output(QIO_CHANNEL(bioc));
     uint8_t *data = NULL;
 
@@ -1883,8 +1892,11 @@ uint8_t *qemu_save_state_to_buffer(size_t *size, Error **errp)
         }
     }
     if (ret == 0) {
-        *size = bioc->usage;
-        data = g_memdup2(bioc->data, bioc->usage);
+        /* The buffer is the state: take it from the channel */
+        *size = last_size = bioc->usage;
+        data = bioc->data;
+        bioc->data = NULL;
+        bioc->capacity = bioc->usage = bioc->offset = 0;
     }
     qemu_fclose(f);
     bdrv_drain_all_end();
