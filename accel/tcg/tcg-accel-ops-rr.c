@@ -232,6 +232,10 @@ static void *rr_cpu_thread_fn(void *arg)
             qemu_notify_event();
         }
 
+        if (icount_enabled()) {
+            /* With a run limit, idle time passes here, at once */
+            icount_idle_advance(cpu ? cpu : first_cpu);
+        }
         rr_wait_io_event();
         rr_deal_with_unplugged_cpus();
 
@@ -249,6 +253,8 @@ static void *rr_cpu_thread_fn(void *arg)
              * waking up the I/O thread and waiting for completion.
              */
             icount_handle_deadline();
+            /* Park at the run limit, if any, until it is raised */
+            icount_run_gate(cpu ? cpu : first_cpu);
 
             cpu_budget = icount_percpu_budget(cpu_count);
         }

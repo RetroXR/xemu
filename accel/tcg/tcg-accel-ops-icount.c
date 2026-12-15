@@ -45,10 +45,16 @@ static int64_t icount_get_limit(void)
          */
         deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
                                               QEMU_TIMER_ATTR_ALL);
-        /* Check realtime timers, because they help with input processing */
-        deadline = qemu_soonest_timeout(deadline,
-                qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME,
-                                           QEMU_TIMER_ATTR_ALL));
+        int64_t headroom = icount_run_limit_headroom();
+        if (headroom >= 0) {
+            /* Slices end only at virtual instants, never at host times */
+            deadline = deadline < 0 ? headroom : MIN(deadline, headroom);
+        } else {
+            /* Check realtime timers, because they help with input processing */
+            deadline = qemu_soonest_timeout(deadline,
+                    qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME,
+                                               QEMU_TIMER_ATTR_ALL));
+        }
 
         /*
          * Maintain prior (possibly buggy) behaviour where if no deadline

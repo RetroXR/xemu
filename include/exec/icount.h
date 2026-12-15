@@ -73,4 +73,16 @@ void icount_start_warp_timer(void);
 void icount_account_warp_timer(void);
 void icount_notify_exit(void);
 
+/*
+ * The run limit (QEMU_CLOCK_VIRTUAL ns): the vCPU runs to it, runs the timers
+ * due there and parks until it is raised. icount_run_until() sets it from a
+ * thread without the BQL and returns once the vCPU has parked there.
+ */
+void icount_set_run_limit(int64_t limit);
+void icount_run_until(int64_t limit);
+bool icount_run_limit_enabled(void);
+int64_t icount_run_limit_headroom(void);
+void icount_run_gate(CPUState *cpu);
+void icount_idle_advance(CPUState *cpu);
+
 #endif /* EXEC_ICOUNT_H */

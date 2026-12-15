@@ -26,6 +26,10 @@ void icount_account_warp_timer(void)
 {
     abort();
 }
+int64_t icount_run_limit_headroom(void)
+{
+    return -1;
+}
 void icount_notify_exit(void)
 {
     abort();

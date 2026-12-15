@@ -50,6 +50,123 @@ static bool icount_sleep = true;
 
 bool icount_align_option;
 
+/*
+ * The run limit: a driver that runs the machine in slices of virtual time
+ * (the libretro core) lets the vCPU run only up to here. The vCPU stops at
+ * the limit, after the timers due there have run, and parks until the limit
+ * is raised; the clock does not warp past it while the vCPU is halted.
+ */
+static bool run_limit_on;
+static int64_t run_limit = INT64_MAX;
+static int64_t parked_limit = -1;
+static QemuMutex park_lock;
+static QemuCond park_cond;
+
+static void park_init(void)
+{
+    static bool done;
+    if (!done) {
+        done = true;
+        qemu_mutex_init(&park_lock);
+        qemu_cond_init(&park_cond);
+    }
+}
+
+bool icount_run_limit_enabled(void)
+{
+    return qatomic_read(&run_limit_on);
+}
+
+/* How far the vCPU may still run, or -1 for no limit */
+int64_t icount_run_limit_headroom(void)
+{
+    if (!qatomic_read(&run_limit_on)) {
+        return -1;
+    }
+    return MAX(0, qatomic_read_i64(&run_limit) - icount_get());
+}
+
+void icount_set_run_limit(int64_t limit)
+{
+    park_init();
+    qatomic_set_i64(&run_limit, limit);
+    qatomic_set(&run_limit_on, true);
+    if (first_cpu) {
+        qemu_cond_broadcast(first_cpu->halt_cond);
+    }
+    qemu_notify_event();
+}
+
+/* With the BQL held, on the vCPU thread */
+void icount_run_gate(CPUState *cpu)
+{
+    if (!qatomic_read(&run_limit_on) || !cpu) {
+        return;
+    }
+    while (icount_get() >= qatomic_read_i64(&run_limit) &&
+           !cpu->stop && cpu_work_list_empty(cpu)) {
+        qemu_mutex_lock(&park_lock);
+        parked_limit = qatomic_read_i64(&run_limit);
+        qemu_cond_broadcast(&park_cond);
+        qemu_mutex_unlock(&park_lock);
+        qemu_cond_wait_bql(cpu->halt_cond);
+    }
+}
+
+/*
+ * With a run limit, on the vCPU thread with the BQL held, where the
+ * instruction count is exact: while every CPU is idle, move the clock on to
+ * the next timer (never past the limit), run the timers due there, and park
+ * at the limit. The main loop, which reads the count while the vCPU may still
+ * be finishing a slice, does not warp the clock then.
+ */
+void icount_idle_advance(CPUState *cpu)
+{
+    if (!qatomic_read(&run_limit_on) || !cpu) {
+        return;
+    }
+    while (runstate_is_running() && all_cpu_threads_idle()) {
+        int64_t cap = qatomic_read_i64(&run_limit) - icount_get();
+        if (cap <= 0) {
+            /* Parked until the limit is raised, or the CPU has work */
+            icount_run_gate(cpu);
+            if (qatomic_read_i64(&run_limit) - icount_get() <= 0) {
+                return;
+            }
+            continue;
+        }
+        int64_t deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                                      ~QEMU_TIMER_ATTR_EXTERNAL);
+        if (deadline < 0 || deadline > cap) {
+            deadline = cap;
+        }
+        if (deadline > 0) {
+            seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                               &timers_state.vm_clock_lock);
+            qatomic_set_i64(&timers_state.qemu_icount_bias,
+                            timers_state.qemu_icount_bias + deadline);
+            seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                                 &timers_state.vm_clock_lock);
+        }
+        qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+    }
+}
+
+/* Without the BQL: raise the limit and wait for the vCPU to park there */
+void icount_run_until(int64_t limit)
+{
+    park_init();
+    bql_lock();
+    icount_set_run_limit(limit);
+    bql_unlock();
+
+    qemu_mutex_lock(&park_lock);
+    while (parked_limit != limit) {
+        qemu_cond_wait(&park_cond, &park_lock);
+    }
+    qemu_mutex_unlock(&park_lock);
+}
+
 /* Do not count executed instructions */
 ICountMode use_icount = ICOUNT_DISABLED;
 
@@ -336,6 +453,10 @@ void icount_start_warp_timer(void)
     clock = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
     deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
                                           ~QEMU_TIMER_ATTR_EXTERNAL);
+    if (qatomic_read(&run_limit_on)) {
+        /* The vCPU thread warps itself: see icount_idle_advance() */
+        return;
+    }
     if (deadline < 0) {
         if (!icount_sleep) {
             warn_report_once("icount sleep disabled and no active timers");
