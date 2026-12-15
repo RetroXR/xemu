@@ -21,6 +21,7 @@
 #include "renderer.h"
 #if HAVE_EXTERNAL_MEMORY
 #include "gloffscreen.h"
+#include "qemu/timer.h"
 #endif
 
 
@@ -98,6 +99,22 @@ static void pgraph_vk_flush(NV2AState *d)
                                        memory_region_size(d->vram));
     for (int i = 0; i < 4; i++) {
         pg->texture_dirty[i] = true;
+    }
+
+    if (xemu_deterministic) {
+        PGRAPHVkState *r = pg->vk_renderer_state;
+
+        /*
+         * A state loaded runs on as in a new process: the shaders, pipeline
+         * and uniforms bound before are looked up again rather than kept for
+         * registers that are not dirty, and a surface made after this is
+         * newer than every texture copied from one before
+         */
+        r->shader_binding = NULL;
+        r->pipeline_binding = NULL;
+        r->uniforms_changed = true;
+        memset(r->uniform_buffer_hashes, 0, sizeof(r->uniform_buffer_hashes));
+        pg->draw_time++;
     }
 
     /* FIXME: Flush more? */
