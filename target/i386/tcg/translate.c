@@ -31,11 +31,17 @@
 #include "exec/helper-proto.h"
 #include "exec/helper-gen.h"
 #include "helper-tcg.h"
+#include "tcg-cpu.h"
 #include "decode-new.h"
 
 #include "exec/log.h"
 
 static int g_use_hard_fpu;
+
+bool x86_hard_fpu_in_use(void)
+{
+    return g_use_hard_fpu;
+}
 
 #if defined(XBOX) && (defined(__x86_64__) || defined(__aarch64__))
 #include "ui/xemu-settings.h"

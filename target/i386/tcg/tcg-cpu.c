@@ -26,6 +26,32 @@
 #include "exec/target_page.h"
 #include "accel/tcg/cpu-ops.h"
 #include "tcg-cpu.h"
+#if defined(XBOX) && defined(__x86_64__)
+#include <xmmintrin.h>
+#include "qemu/timer.h"
+
+/*
+ * With the hard FPU the x87 rounding of the code TCG generates is the host's
+ * MXCSR, which the vCPU thread's other code computes with too. For a machine
+ * that repeats exactly, it is a function of the guest's state while the guest
+ * runs (its control word's rounding) and the default otherwise, so that what
+ * runs between cpu_exec() calls, timers included, and a state loaded in
+ * between do not depend on the last translation block that set it.
+ */
+static void x86_hard_fpu_mxcsr(CPUX86State *env)
+{
+    if (xemu_deterministic && x86_hard_fpu_in_use()) {
+        _mm_setcsr(env ? 0x1f80 | ((env->fpuc & 0xc00) << 3) : 0x1f80);
+    }
+}
+
+void x86_hard_fpu_fpuc_changed(CPUX86State *env)
+{
+    if (current_cpu && cpu_env(current_cpu) == env) {
+        x86_hard_fpu_mxcsr(env);
+    }
+}
+#endif
 
 /* Frob eflags into and out of the CPU temporary format.  */
 
@@ -38,6 +64,9 @@ static void x86_cpu_exec_enter(CPUState *cs)
     env->df = 1 - (2 * ((env->eflags >> 10) & 1));
     CC_OP = CC_OP_EFLAGS;
     env->eflags &= ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+#if defined(XBOX) && defined(__x86_64__)
+    x86_hard_fpu_mxcsr(env);
+#endif
 }
 
 static void x86_cpu_exec_exit(CPUState *cs)
@@ -46,6 +75,9 @@ static void x86_cpu_exec_exit(CPUState *cs)
     CPUX86State *env = &cpu->env;
 
     env->eflags = cpu_compute_eflags(env);
+#if defined(XBOX) && defined(__x86_64__)
+    x86_hard_fpu_mxcsr(NULL);
+#endif
 }
 
 static TCGTBCPUState x86_get_tb_cpu_state(CPUState *cs)

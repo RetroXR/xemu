@@ -2827,11 +2827,18 @@ static inline void cpu_set_mxcsr(CPUX86State *env, uint32_t mxcsr)
     }
 }
 
+#if defined(XBOX) && defined(__x86_64__)
+void x86_hard_fpu_fpuc_changed(CPUX86State *env);
+#endif
+
 static inline void cpu_set_fpuc(CPUX86State *env, uint16_t fpuc)
 {
      env->fpuc = fpuc;
      if (tcg_enabled()) {
         update_fp_status(env);
+#if defined(XBOX) && defined(__x86_64__)
+        x86_hard_fpu_fpuc_changed(env);
+#endif
      }
 
     /*

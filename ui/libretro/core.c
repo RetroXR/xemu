@@ -1616,13 +1616,6 @@ static bool machine_load(const char *game_path, int console)
     }
     det_mode = variable_is("xemu_deterministic", "enabled", false);
     if (det_mode) {
-        /*
-         * The host's FPU keeps x87 registers in its own form, so that one
-         * the guest has emptied holds what the host left there
-         */
-        g_config.perf.hard_fpu = false;
-    }
-    if (det_mode) {
         /* An EEPROM generated for this console is the same in every run */
         xbox_eeprom_seed = 0x58424f58 + machine_console;
     }

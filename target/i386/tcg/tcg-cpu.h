@@ -84,4 +84,6 @@ bool tcg_cpu_realizefn(CPUState *cs, Error **errp);
 
 int x86_mmu_index_pl(CPUX86State *env, unsigned pl);
 
+bool x86_hard_fpu_in_use(void);
+
 #endif /* TCG_CPU_H */
