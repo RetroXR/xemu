@@ -1600,6 +1600,17 @@ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
     co = qemu_coroutine_create(co_entry, acb);
     aio_co_enter(qemu_get_current_aio_context(), co);
 
+    if (xemu_deterministic &&
+        qemu_get_current_aio_context() == qemu_get_aio_context()) {
+        /*
+         * Finish the request now, and complete it at this instant of guest
+         * time: when the host's disk finished it is not the guest's affair.
+         */
+        while (acb->rwco.ret == NOT_DONE) {
+            aio_poll(qemu_get_aio_context(), true);
+        }
+    }
+
     acb->has_returned = true;
     if (acb->rwco.ret != NOT_DONE) {
         replay_bh_schedule_oneshot_event(qemu_get_current_aio_context(),

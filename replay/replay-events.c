@@ -122,9 +122,16 @@ void replay_add_event(ReplayAsyncEventKind event_kind,
     cpu_exit(first_cpu);
 }
 
+static void deferred_bh(void *opaque)
+{
+    aio_bh_call(opaque);
+}
+
 void replay_bh_schedule_event(QEMUBH *bh)
 {
-    if (events_enabled) {
+    if (xemu_deterministic) {
+        timer_defer_virtual(deferred_bh, bh);
+    } else if (events_enabled) {
         uint64_t id = replay_get_current_icount();
         replay_add_event(REPLAY_ASYNC_EVENT_BH, bh, NULL, id);
     } else {
@@ -135,7 +142,9 @@ void replay_bh_schedule_event(QEMUBH *bh)
 void replay_bh_schedule_oneshot_event(AioContext *ctx,
     QEMUBHFunc *cb, void *opaque)
 {
-    if (events_enabled) {
+    if (xemu_deterministic) {
+        timer_defer_virtual(cb, opaque);
+    } else if (events_enabled) {
         uint64_t id = replay_get_current_icount();
         replay_add_event(REPLAY_ASYNC_EVENT_BH_ONESHOT, cb, opaque, id);
     } else {

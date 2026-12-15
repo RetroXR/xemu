@@ -633,6 +633,31 @@ int64_t timerlistgroup_deadline_ns(QEMUTimerListGroup *tlg)
     return deadline;
 }
 
+bool xemu_deterministic;
+
+typedef struct DeferredCall {
+    QEMUTimer *timer;
+    void (*cb)(void *opaque);
+    void *opaque;
+} DeferredCall;
+
+static void deferred_call(void *opaque)
+{
+    DeferredCall *call = opaque;
+    call->cb(call->opaque);
+    timer_free(call->timer);
+    g_free(call);
+}
+
+void timer_defer_virtual(void (*cb)(void *opaque), void *opaque)
+{
+    DeferredCall *call = g_new(DeferredCall, 1);
+    call->cb = cb;
+    call->opaque = opaque;
+    call->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, deferred_call, call);
+    timer_mod(call->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
 int64_t qemu_clock_get_ns(QEMUClockType type)
 {
     switch (type) {

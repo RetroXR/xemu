@@ -639,6 +639,24 @@ static inline void timer_free(QEMUTimer *ts)
     }
 }
 
+/*
+ * True when the machine runs deterministically (xemu's libretro core):
+ * everything the guest can see happens at an instant of QEMU_CLOCK_VIRTUAL,
+ * never at a moment of the host's choosing.
+ */
+extern bool xemu_deterministic;
+
+/**
+ * timer_defer_virtual:
+ * @cb: the function to call
+ * @opaque: its argument
+ *
+ * Call @cb from a one-shot QEMU_CLOCK_VIRTUAL timer due now: at the next
+ * point the vCPU checks its timers, which is an instant of guest time,
+ * rather than when the main loop gets to a bottom half.
+ */
+void timer_defer_virtual(void (*cb)(void *opaque), void *opaque);
+
 /**
  * timer_mod_ns:
  * @ts: the timer
