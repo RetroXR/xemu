@@ -516,7 +516,9 @@ void xemu_input_process_sdl_events(const SDL_Event *event)
 void xemu_input_update_controller(ControllerState *state)
 {
     int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-    if (ABS(now - state->last_input_updated_ts) <
+    /* A deterministic machine reads its input whenever the guest asks */
+    if (!xemu_deterministic &&
+        ABS(now - state->last_input_updated_ts) <
         XEMU_INPUT_MIN_INPUT_UPDATE_INTERVAL_US) {
         return;
     }
