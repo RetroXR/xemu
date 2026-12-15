@@ -32,6 +32,7 @@
 #include "exec/helper-gen.h"
 #include "helper-tcg.h"
 #include "tcg-cpu.h"
+#include "qemu/timer.h"
 #include "decode-new.h"
 
 #include "exec/log.h"
@@ -4361,6 +4362,14 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         gen_exception_gpf(dc);
         break;
     case 2:
+#if defined(XBOX) && defined(__x86_64__)
+        if (g_use_hard_fpu && xemu_deterministic) {
+            /* What it held of the x87 is in env, as of the last one */
+            memset(dc->fpregs, 0, sizeof(dc->fpregs));
+            dc->ft0 = NULL;
+            dc->fpstt_delta = 0;
+        }
+#endif
         /* Restore state that may affect the next instruction. */
         dc->pc = dc->base.pc_next;
         assert(dc->cc_op_dirty == orig_cc_op_dirty);
@@ -4380,6 +4389,21 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
      * 15-byte boundary was exceeded).
      */
     dc->base.pc_next = dc->pc;
+
+#if defined(XBOX) && defined(__x86_64__)
+    if (g_use_hard_fpu && xemu_deterministic) {
+        /*
+         * The x87 registers back in env after each instruction: a block left
+         * in its middle, as for an I/O access that is not its last under
+         * icount, has done all that the instructions before did. Whether that
+         * happens depends on what the process translated before, which a
+         * state loaded into a new process has not.
+         */
+        bool flcr_set = dc->flcr_set;
+        gen_flush_fp(dc);
+        dc->flcr_set = flcr_set;
+    }
+#endif
     if (dc->base.is_jmp == DISAS_NEXT) {
         if (dc->flags & (HF_TF_MASK | HF_INHIBIT_IRQ_MASK)) {
             /*
