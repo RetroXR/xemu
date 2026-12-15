@@ -1,0 +1,21 @@
+# One Xbox boots Halo: Combat Evolved with Deterministic Timing, reaches the
+# main menu and opens MULTIPLAYER. It proves the machine repeats: again, in
+# other orders, from the save in the middle (in a new process) and rewound
+# into the running one.
+#
+#   make -C samples/link/harness proof PROOF=$PWD/tests/link/xemu_halo_one.scn \
+#      BIND='xemu=/abs/xemu_libretro.dll halo=/abs/halo.iso sys=/abs/system/xemu'
+#
+# halo is Halo: Combat Evolved (USA) (Rev 2), the redump image; sys is a
+# folder named xemu with mcpx_1.0.bin, a BIOS and xbox_hdd.qcow2.
+system sys
+console 0 core=xemu rom=halo
+option 0 xemu_deterministic enabled
+option 0 xemu_renderer vulkan
+option 0 xemu_skip_boot_anim enabled
+input 0 0 xemu_halo_one_c0.inp
+900 save mid
+900 checkpoint mid
+1920 checkpoint menu
+2100 checkpoint multiplayer
+2100 end

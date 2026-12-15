@@ -1600,7 +1600,7 @@ static bool machine_load(const char *game_path, int console)
         g_mutex_unlock(&state_lock);
         xemu_libretro_audio_reset();
         game_loaded = true;
-        xemu_libretro_net_attach(environ_cb);
+        xemu_libretro_net_attach(environ_cb, det_mode);
         return true;
     } else if (state != CORE_STOPPED) {
         show_message("xemu: the emulator failed to start earlier; restart "
@@ -1647,7 +1647,7 @@ static bool machine_load(const char *game_path, int console)
     }
 
     game_loaded = true;
-    xemu_libretro_net_attach(environ_cb);
+    xemu_libretro_net_attach(environ_cb, det_mode);
     return true;
 }
 
@@ -1974,7 +1974,19 @@ static void det_run_span(void)
         process_commands();
     }
 
-    icount_run_until(end);
+    /* Never past a grant: run to it, advance, and on to the frame's end */
+    xemu_libretro_net_frame_start(frame_edge, end);
+    int64_t at = frame_edge;
+    for (;;) {
+        int64_t limit = MIN(end, xemu_libretro_net_grant());
+        icount_run_until(limit);
+        at = limit;
+        if (at >= end) {
+            break;
+        }
+        xemu_libretro_net_advance(at, end);
+    }
+    xemu_libretro_net_frame_end(end);
     frame_edge = end;
 }
 
@@ -2099,24 +2111,30 @@ static void machine_run(void)
  * parked, behind a header of the core's own.
  */
 #define STATE_MAGIC 0x584c5253u /* "SRLX" */
-#define STATE_VERSION 1
+#define STATE_VERSION 2
 
 typedef struct StateHeader {
     uint32_t magic;
     uint32_t version;
     int64_t frame_edge;
     uint64_t machine_size;
+    uint64_t link_size;
 } StateHeader;
 
 /* The machine's state at this frame edge, until it runs on */
 static uint8_t *state_cache;
 static size_t state_cache_size;
+static GByteArray *link_cache;
 
 static void drop_state_cache(void)
 {
     g_free(state_cache);
     state_cache = NULL;
     state_cache_size = 0;
+    if (link_cache) {
+        g_byte_array_unref(link_cache);
+        link_cache = NULL;
+    }
 }
 
 static bool can_save_state(void)
@@ -2164,12 +2182,13 @@ static bool build_state_cache(void)
         error_free(err);
         return false;
     }
+    link_cache = xemu_libretro_net_save_state();
     return true;
 }
 
 static size_t state_size(void)
 {
-    return sizeof(StateHeader) + state_cache_size;
+    return sizeof(StateHeader) + state_cache_size + link_cache->len;
 }
 
 static size_t machine_serialize_size(void)
@@ -2191,10 +2210,12 @@ static bool machine_serialize(void *data, size_t size)
         .version = STATE_VERSION,
         .frame_edge = frame_edge,
         .machine_size = state_cache_size,
+        .link_size = link_cache->len,
     };
     uint8_t *p = data;
     memcpy(p, &h, sizeof(h));
     memcpy(p + sizeof(h), state_cache, state_cache_size);
+    memcpy(p + sizeof(h) + state_cache_size, link_cache->data, link_cache->len);
     memset(p + state_size(), 0, size - state_size());
     return true;
 }
@@ -2207,7 +2228,8 @@ static bool machine_unserialize(const void *data, size_t size)
     }
     memcpy(&h, data, sizeof(h));
     if (h.magic != STATE_MAGIC || h.version != STATE_VERSION ||
-        h.machine_size > size - sizeof(h)) {
+        h.machine_size > size - sizeof(h) ||
+        h.link_size > size - sizeof(h) - h.machine_size) {
         xemu_libretro_log(RETRO_LOG_ERROR, "Not a state of this core\n");
         return false;
     }
@@ -2218,6 +2240,13 @@ static bool machine_unserialize(const void *data, size_t size)
     vm_stop(RUN_STATE_RESTORE_VM);
     bool ok = qemu_load_state_from_buffer((const uint8_t *)data + sizeof(h),
                                           h.machine_size, &err);
+    if (ok) {
+        ok = xemu_libretro_net_load_state(
+            (const uint8_t *)data + sizeof(h) + h.machine_size, h.link_size);
+        if (!ok) {
+            error_setg(&err, "the link's state is not valid");
+        }
+    }
     if (ok) {
         frame_edge = h.frame_edge;
         /* The vCPU goes no further than the edge the state was saved at */

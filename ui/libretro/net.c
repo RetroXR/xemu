@@ -10,13 +10,25 @@
  * as a real one does. Several cores speak the same wire, so an Xbox can
  * share a hub with consoles of other kinds and ignore their traffic.
  *
- * The machine free-runs in real time and cannot be held at a tick, so it
- * never waits on the bus: it publishes where its virtual clock is, with a
- * horizon far ahead so that a peer which does keep to ticks is never held
- * back by it, and asks to advance no further than it already is, which is
- * granted at once. Frames are handed over as soon as they arrive. The link
- * is up while another console is attached to the same bus, which is what a
- * real port reports with a powered console at the other end of its cable.
+ * Link interface v1 (RETRO_ENVIRONMENT_GET_LINK_INTERFACE). The port is on a
+ * shared medium, a hub every console in the session is plugged into, and its
+ * clock is the guest's QEMU_CLOCK_VIRTUAL in ns. It is attached only when the
+ * machine runs deterministically, since only then does retro_run() cover a
+ * fixed span of guest time and stop the vCPU at a grant:
+ *
+ * - retro_run() makes the frame-start advance before the guest runs, an
+ *   advance at each grant it stops at, and the frame-end publish; every link
+ *   call is made on its thread, with the vCPU parked.
+ * - What the NIC sends while the guest runs is queued, and sent at the next
+ *   advance, stamped at the promise then published, which it was sent before.
+ * - What arrives is applied at its landing tick: a QEMU_CLOCK_VIRTUAL timer
+ *   hands it to the NIC at that instant of guest time.
+ * - The link is up while another console is on the hub, which is what a real
+ *   port reports with a powered console at the other end of its cable; it
+ *   changes only at a frame edge.
+ *
+ * The frames received and not yet handed over, the promise and the link
+ * state go into the core's save state.
  *
  * Copyright (c) 2026 xemu contributors
  *
@@ -46,29 +58,53 @@
 
 /* The Xbox has no other link port, so its Ethernet port is the first */
 #define LINK_PORT 0
-#define LINK_PROTOCOL "ethernet"
 /* Ticks are QEMU_CLOCK_VIRTUAL nanoseconds */
 #define LINK_CLOCK_RATE 1000000000ULL
-#define LINK_HORIZON_NS (60 * NANOSECONDS_PER_SECOND)
-#define POLL_INTERVAL_NS (1 * SCALE_MS)
-#define MAX_FRAME 4096
-#define MAX_FRAMES_PER_POLL 256
+/* How far ahead of where it stands the port promises: a frame's latency */
+#define LINK_LOOKAHEAD_NS 2000000
+#define MAX_FRAME RETRO_LINK_MAX_PAYLOAD
 #define NIC_NAME "nvnet.0"
 #define HUB_ID 0
+#define STATE_VERSION 1
 
-/* The interface and the attached port: set by the frontend's thread */
-static GMutex link_lock;
+static const struct retro_link_port_info port_info = {
+    .port = LINK_PORT,
+    .protocol_id = RETRO_LINK_PROTOCOL_ETHERNET,
+    .desc = "Ethernet",
+    .clock_rate = LINK_CLOCK_RATE,
+    .max_ports = 0,
+    .flags = RETRO_LINK_PORT_SHARED_MEDIUM,
+    .idle_ticks = 0,
+};
+static const struct retro_link_port_info *const port_list[] = {
+    &port_info, NULL
+};
+
+typedef struct Frame {
+    int64_t tick;
+    size_t len;
+    uint8_t data[];
+} Frame;
+
+/* The interface and the port: retro_run()'s thread */
 static struct retro_link_interface iface;
-static bool have_iface;
 static retro_link_port_t *handle;
+static int64_t promise;
+static int64_t grant = INT64_MAX;
 static uint64_t frames_sent, frames_received, frames_dropped;
 
-/* Main loop only */
+/* Sent by the NIC while the guest runs, for the next advance */
+static GMutex tx_lock;
+static GQueue tx_queue = G_QUEUE_INIT;
+
+/* Received, by landing tick, until the NIC is handed them */
+static GMutex rx_lock;
+static GQueue rx_queue = G_QUEUE_INIT;
+static QEMUTimer *rx_timer;
+
+/* What the NIC has been told, with the BQL */
 static NetClientState *link_nc;
-static QEMUTimer *poll_timer;
-static int link_up = -1;
-static uint8_t (*rx_frames)[MAX_FRAME];
-static size_t rx_lengths[MAX_FRAMES_PER_POLL];
+static bool link_up;
 
 static void queue_log(int level, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
 static void queue_log(int level, const char *fmt, ...)
@@ -81,24 +117,35 @@ static void queue_log(int level, const char *fmt, ...)
     g_free(msg);
 }
 
-/* What the NIC sends, on whichever thread it sends it */
+static Frame *frame_new(int64_t tick, const void *data, size_t len)
+{
+    Frame *f = g_malloc(sizeof(Frame) + len);
+    f->tick = tick;
+    f->len = len;
+    memcpy(f->data, data, len);
+    return f;
+}
+
+static void clear_queue(GMutex *lock, GQueue *q)
+{
+    g_mutex_lock(lock);
+    Frame *f;
+    while ((f = g_queue_pop_head(q))) {
+        g_free(f);
+    }
+    g_mutex_unlock(lock);
+}
+
+/* What the NIC sends, on the vCPU thread, at an instant of guest time */
 static ssize_t link_receive(NetClientState *nc, const uint8_t *buf,
                             size_t size)
 {
-    if (size > MAX_FRAME) {
-        return size;
-    }
-
-    g_mutex_lock(&link_lock);
-    if (handle) {
-        uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        if (iface.send_msg(handle, now, RETRO_LINK_BROADCAST, buf, size)) {
-            frames_sent++;
-        }
-    }
-    g_mutex_unlock(&link_lock);
-
     /* With nobody to hear it, the frame is lost on the wire */
+    if (handle && size <= MAX_FRAME) {
+        g_mutex_lock(&tx_lock);
+        g_queue_push_tail(&tx_queue, frame_new(0, buf, size));
+        g_mutex_unlock(&tx_lock);
+    }
     return size;
 }
 
@@ -108,12 +155,12 @@ static NetClientInfo link_info = {
     .receive = link_receive,
 };
 
-static void set_link(bool up)
+/* With the BQL */
+static void set_link(bool up, bool quiet)
 {
-    if (link_up == up) {
+    if (!link_nc) {
         return;
     }
-    link_up = up;
 
     Error *err = NULL;
     qmp_set_link(NIC_NAME, up, &err);
@@ -123,53 +170,161 @@ static void set_link(bool up)
         error_free(err);
         return;
     }
-    queue_log(RETRO_LOG_WARN, "[Ethernet] link %s", up ? "up" : "down");
+    if (link_up != up && !quiet) {
+        queue_log(RETRO_LOG_INFO, "[Ethernet] link %s", up ? "up" : "down");
+    }
+    link_up = up;
 }
 
-static void link_poll(void *opaque)
+static void arm_rx_timer(void)
 {
-    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    unsigned count = 0;
-    int n = 0;
+    g_mutex_lock(&rx_lock);
+    Frame *head = g_queue_peek_head(&rx_queue);
+    if (head) {
+        timer_mod(rx_timer, head->tick);
+    } else {
+        timer_del(rx_timer);
+    }
+    g_mutex_unlock(&rx_lock);
+}
 
-    g_mutex_lock(&link_lock);
-    if (handle) {
-        /* Publish, never wait: a request no further than here is granted */
-        iface.advance(handle, now, now + LINK_HORIZON_NS, 0, NULL);
+/* At a frame's landing tick, with the BQL: hand it to the NIC */
+static void rx_deliver(void *opaque)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (;;) {
+        g_mutex_lock(&rx_lock);
+        Frame *f = g_queue_peek_head(&rx_queue);
+        if (!f || f->tick > now) {
+            g_mutex_unlock(&rx_lock);
+            break;
+        }
+        g_queue_pop_head(&rx_queue);
+        g_mutex_unlock(&rx_lock);
 
         /*
-         * Copied out first: the hub may answer a frame on the spot, through
-         * link_receive, which takes the lock again.
+         * A NIC that cannot take a frame now loses it, as a real one does: a
+         * frame queued for later would be state no save holds
          */
-        while (n < MAX_FRAMES_PER_POLL) {
-            uint64_t tick;
-            unsigned from;
-            size_t len = MAX_FRAME;
-            if (!iface.recv_msg(handle, &tick, &from, rx_frames[n], &len)) {
+        if (link_up && qemu_can_send_packet(link_nc)) {
+            qemu_send_packet(link_nc, f->data, f->len);
+            frames_received++;
+        } else {
+            frames_dropped++;
+        }
+        g_free(f);
+    }
+    arm_rx_timer();
+}
+
+static gint by_tick(gconstpointer a, gconstpointer b, gpointer user)
+{
+    const Frame *x = a, *y = b;
+    return x->tick < y->tick ? -1 : x->tick > y->tick;
+}
+
+/* After every advance: take what has become receivable, for its landing */
+static void drain_rx(void)
+{
+    static uint8_t buf[MAX_FRAME];
+    bool any = false;
+
+    for (;;) {
+        uint64_t tick;
+        unsigned from;
+        size_t len = sizeof(buf);
+        if (!iface.recv_msg(handle, &tick, &from, buf, &len)) {
+            if (!len) {
                 break;
             }
-            rx_lengths[n++] = len;
+            /* Longer than any frame: not for this port */
+            iface.recv_msg(handle, NULL, NULL, NULL, NULL);
+            continue;
         }
-        if (iface.peers(handle, &count) < 0) {
-            count = 0;
-        }
+        g_mutex_lock(&rx_lock);
+        /* Equal ticks keep the bus's order */
+        g_queue_insert_sorted(&rx_queue, frame_new(tick, buf, len), by_tick,
+                              NULL);
+        g_mutex_unlock(&rx_lock);
+        any = true;
     }
-    g_mutex_unlock(&link_lock);
+    if (any) {
+        arm_rx_timer();
+    }
+}
 
-    set_link(count >= 2);
-
-    for (int i = 0; i < n; i++) {
-        if (link_up) {
-            /* Queued by QEMU while the NIC has no room, up to a limit */
-            qemu_send_packet(link_nc, rx_frames[i], rx_lengths[i]);
-            qatomic_inc(&frames_received);
-        } else {
-            qatomic_inc(&frames_dropped);
+/* Before every advance: what the NIC sent, stamped at the promise */
+static void flush_tx(void)
+{
+    for (;;) {
+        g_mutex_lock(&tx_lock);
+        Frame *f = g_queue_pop_head(&tx_queue);
+        g_mutex_unlock(&tx_lock);
+        if (!f) {
+            break;
         }
+        if (iface.send_msg(handle, promise, RETRO_LINK_BROADCAST, f->data,
+                           f->len)) {
+            frames_sent++;
+        }
+        g_free(f);
+    }
+}
+
+static void advance(int64_t now, int64_t end, uint32_t *wake)
+{
+    flush_tx();
+    promise = MAX(promise, now + LINK_LOOKAHEAD_NS);
+    uint64_t g = iface.advance(handle, now, promise, MIN(promise, end), wake);
+    grant = g == RETRO_LINK_UNBOUNDED ? INT64_MAX : (int64_t)g;
+    drain_rx();
+}
+
+void xemu_libretro_net_frame_start(int64_t now, int64_t end)
+{
+    grant = INT64_MAX;
+    if (!handle) {
+        return;
     }
 
-    timer_mod(poll_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + POLL_INTERVAL_NS);
+    uint32_t wake = 0;
+    advance(now, end, &wake);
+
+    /* Membership changes only at a frame edge, which this is */
+    unsigned count = 0;
+    if (iface.peers(handle, &count) < 0) {
+        count = 0;
+    }
+    bool up = count >= 2;
+    if (up != link_up) {
+        xemu_main_loop_lock();
+        set_link(up, false);
+        xemu_main_loop_unlock();
+    }
+}
+
+int64_t xemu_libretro_net_grant(void)
+{
+    return handle ? grant : INT64_MAX;
+}
+
+void xemu_libretro_net_advance(int64_t now, int64_t end)
+{
+    if (handle) {
+        advance(now, end, NULL);
+    }
+}
+
+void xemu_libretro_net_frame_end(int64_t end)
+{
+    if (!handle) {
+        return;
+    }
+    flush_tx();
+    promise = MAX(promise, end);
+    iface.advance(handle, end, promise, end, NULL);
+    grant = INT64_MAX;
 }
 
 void xemu_libretro_net_init(void)
@@ -184,65 +339,159 @@ void xemu_libretro_net_init(void)
     if (!net_hub_add_port(HUB_ID, "xemu-link-hubport", link_nc)) {
         xemu_libretro_log(RETRO_LOG_WARN,
                           "[Ethernet] could not join the NIC's hub\n");
+        link_nc = NULL;
         return;
     }
-    rx_frames = g_malloc(MAX_FRAMES_PER_POLL * MAX_FRAME);
+    rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rx_deliver, NULL);
 
     /* Cabled to nothing until the bus says otherwise */
-    set_link(false);
-
-    poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, link_poll, NULL);
-    timer_mod(poll_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + POLL_INTERVAL_NS);
+    set_link(false, true);
 }
 
-void xemu_libretro_net_attach(bool (*environ_cb)(unsigned cmd, void *data))
+void xemu_libretro_net_attach(bool (*environ_cb)(unsigned cmd, void *data),
+                              bool deterministic)
 {
-    struct retro_link_interface found = { 0 };
+    struct retro_link_interface found;
+    memset(&found, 0, sizeof(found));
     found.interface_version = RETRO_LINK_INTERFACE_VERSION;
-    bool ok = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &found);
+    found.ports = port_list;
 
-    g_mutex_lock(&link_lock);
-    if (handle) {
-        iface.detach(handle);
-        handle = NULL;
-    }
-    have_iface = ok;
-    if (ok) {
-        iface = found;
-        handle = iface.attach(LINK_PORT, LINK_PROTOCOL, LINK_CLOCK_RATE);
-    }
+    handle = NULL;
     frames_sent = frames_received = frames_dropped = 0;
-    bool attached = handle != NULL;
-    g_mutex_unlock(&link_lock);
-
-    if (!ok) {
+    if (!environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &found)) {
         xemu_libretro_log(RETRO_LOG_INFO, "[Ethernet] the frontend has no "
                           "link bus; the network port stays unplugged\n");
-    } else if (!attached) {
+        return;
+    }
+    iface = found;
+    if (!deterministic) {
+        xemu_libretro_log(RETRO_LOG_WARN, "[Ethernet] the network port needs "
+                          "Deterministic Timing; it stays unplugged\n");
+        return;
+    }
+
+    handle = iface.attach(LINK_PORT, RETRO_LINK_PROTOCOL_ETHERNET,
+                          LINK_CLOCK_RATE);
+    if (!handle) {
         xemu_libretro_log(RETRO_LOG_WARN, "[Ethernet] could not attach link "
                           "port %d\n", LINK_PORT);
-    } else {
-        xemu_libretro_log(RETRO_LOG_WARN, "[Ethernet] attached to link port "
-                          "%d (%s)\n", LINK_PORT, LINK_PROTOCOL);
+        return;
     }
+    xemu_libretro_log(RETRO_LOG_INFO, "[Ethernet] attached to link port %d "
+                      "(%s)\n", LINK_PORT, RETRO_LINK_PROTOCOL_ETHERNET);
 }
 
 void xemu_libretro_net_detach(void)
 {
-    g_mutex_lock(&link_lock);
     retro_link_port_t *h = handle;
     handle = NULL;
-    if (h) {
-        iface.detach(h);
+    if (!h) {
+        return;
     }
-    uint64_t sent = frames_sent;
-    g_mutex_unlock(&link_lock);
 
-    if (h) {
-        xemu_libretro_log(RETRO_LOG_WARN, "[Ethernet] detached: %" PRIu64
-                          " frames sent, %" PRIu64 " received, %" PRIu64
-                          " dropped\n", sent, qatomic_read(&frames_received),
-                          qatomic_read(&frames_dropped));
+    iface.detach(h);
+    clear_queue(&tx_lock, &tx_queue);
+    clear_queue(&rx_lock, &rx_queue);
+    xemu_libretro_log(RETRO_LOG_INFO, "[Ethernet] detached: %" PRIu64
+                      " frames sent, %" PRIu64 " received, %" PRIu64
+                      " dropped\n", frames_sent, frames_received,
+                      frames_dropped);
+}
+
+/*
+ * The state, at a frame edge: the version, whether the link is up, the
+ * promise, then each frame not yet handed to the NIC: landing tick, length
+ * and bytes. All little endian.
+ */
+static void put_le(GByteArray *out, uint64_t v, int bytes)
+{
+    for (int i = 0; i < bytes; i++) {
+        uint8_t b = v >> (8 * i);
+        g_byte_array_append(out, &b, 1);
     }
+}
+
+static bool get_le(const uint8_t **p, const uint8_t *end, uint64_t *v,
+                   int bytes)
+{
+    if (end - *p < bytes) {
+        return false;
+    }
+    *v = 0;
+    for (int i = 0; i < bytes; i++) {
+        *v |= (uint64_t)(*p)[i] << (8 * i);
+    }
+    *p += bytes;
+    return true;
+}
+
+GByteArray *xemu_libretro_net_save_state(void)
+{
+    GByteArray *out = g_byte_array_new();
+    put_le(out, STATE_VERSION, 4);
+    put_le(out, link_up, 1);
+    put_le(out, promise, 8);
+
+    g_mutex_lock(&rx_lock);
+    put_le(out, g_queue_get_length(&rx_queue), 4);
+    for (GList *l = rx_queue.head; l; l = l->next) {
+        Frame *f = l->data;
+        put_le(out, f->tick, 8);
+        put_le(out, f->len, 4);
+        g_byte_array_append(out, f->data, f->len);
+    }
+    g_mutex_unlock(&rx_lock);
+    return out;
+}
+
+bool xemu_libretro_net_load_state(const void *data, size_t size)
+{
+    const uint8_t *p = data, *end = p + size;
+    uint64_t version, up, prom, count;
+    if (!get_le(&p, end, &version, 4) || version != STATE_VERSION ||
+        !get_le(&p, end, &up, 1) || !get_le(&p, end, &prom, 8) ||
+        !get_le(&p, end, &count, 4)) {
+        return false;
+    }
+
+    GQueue frames = G_QUEUE_INIT;
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t tick, len;
+        if (!get_le(&p, end, &tick, 8) || !get_le(&p, end, &len, 4) ||
+            len > MAX_FRAME || end - p < len) {
+            Frame *f;
+            while ((f = g_queue_pop_head(&frames))) {
+                g_free(f);
+            }
+            return false;
+        }
+        g_queue_push_tail(&frames, frame_new(tick, p, len));
+        p += len;
+    }
+
+    clear_queue(&tx_lock, &tx_queue);
+    clear_queue(&rx_lock, &rx_queue);
+    g_mutex_lock(&rx_lock);
+    rx_queue = frames;
+    g_mutex_unlock(&rx_lock);
+    promise = prom;
+    grant = INT64_MAX;
+
+    /*
+     * With the BQL, as the caller holds it. The NIC's registers came with the
+     * state: only the host's side of the link is set, which tells the NIC
+     * nothing that would change them.
+     */
+    NetClientState *ncs[MAX_QUEUE_NUM];
+    int queues = qemu_find_net_clients_except(NIC_NAME, ncs,
+                                              NET_CLIENT_DRIVER__MAX,
+                                              MAX_QUEUE_NUM);
+    for (int i = 0; i < queues; i++) {
+        ncs[i]->link_down = !up;
+    }
+    link_up = up;
+    if (rx_timer) {
+        arm_rx_timer();
+    }
+    return true;
 }

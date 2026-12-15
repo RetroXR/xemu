@@ -1,0 +1,35 @@
+# Two Xboxes play Halo: Combat Evolved over system link, on one Ethernet hub
+# (protocol "ethernet", a shared medium: no cable line). Both boot to the main
+# menu, open MULTIPLAYER, SYSTEM LINK PLAY (enabled once the link is up) and
+# make a player profile. Console 0 creates a game (Battle Creek, Slayer); in
+# console 1's list of System Link Games it shows up, found by the broadcasts
+# the two exchange, and console 1 joins it. Both then wait in the same lobby,
+# its countdown running on each. The save is taken in the lobby, with the
+# consoles exchanging frames every few frames, and console 1 is reset near
+# the end.
+#
+#   make -C samples/link/harness proof PROOF=$PWD/tests/link/xemu_halo_link.scn \
+#      BIND='xemu=/abs/xemu_libretro.dll halo=/abs/halo.iso sys=/abs/system/xemu'
+#
+# halo is Halo: Combat Evolved (USA) (Rev 2), the redump image; sys is a
+# folder named xemu with mcpx_1.0.bin, a BIOS and xbox_hdd.qcow2. Console 2
+# gets an EEPROM generated for it, so a MAC address of its own.
+system sys
+console 0 core=xemu rom=halo
+console 1 core=xemu rom=halo
+option 0 xemu_deterministic enabled
+option 0 xemu_renderer vulkan
+option 0 xemu_skip_boot_anim enabled
+option 1 xemu_deterministic enabled
+option 1 xemu_renderer vulkan
+option 1 xemu_skip_boot_anim enabled
+option 1 xemu_console 2
+input 0 0 xemu_halo_link_c0.inp
+input 1 0 xemu_halo_link_c1.inp
+2520 checkpoint browser
+3000 checkpoint host_listed
+3200 save mid
+3200 checkpoint lobby
+3300 reset 1
+3360 checkpoint last
+3360 end

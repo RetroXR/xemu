@@ -178,18 +178,25 @@ Disabled, it is the core as before:
 - Consoles 2-8 keep their files in `<save directory>/xemu/console<N>/`: a hard
   disk copied from the system directory (never used in place) and an EEPROM
   generated for them, never copied, so each has a MAC address of its own.
-- The Ethernet port, on a frontend that offers the link interface
-  (`RETRO_ENVIRONMENT_GET_LINK_INTERFACE`, libretro/RetroArch#19454, defined in
-  `libretro.h`): link port 0, protocol `ethernet`, one message per
-  Ethernet II frame, broadcast to every console on the bus, which is the wire
-  the frontend's Dolphin and PCSX2 cores speak too. `net.c` puts a client on
-  the NIC's hub. The machine runs in real time and is never held at a tick: it
-  publishes its virtual clock (ns) with a horizon far ahead and asks to advance
-  no further than it is, and hands frames over as they arrive. The link is up
-  while another console is attached to the same bus, so the dashboard shows the
-  cable, and games find each other the way two consoles on a crossover cable
-  did (system link needs no DHCP server). Several consoles in one frontend,
-  cabled to each other, play system link.
+- The Ethernet port, on a frontend that offers link interface v1
+  (`RETRO_ENVIRONMENT_GET_LINK_INTERFACE`, `libretro.h`) and with
+  Deterministic Timing: link port 0, protocol `ethernet` on a shared medium (a
+  hub every console in the session is on), clock 1 GHz (the guest's ns), one
+  message per Ethernet II frame, broadcast to every console on the bus, which
+  is the wire the frontend's Dolphin and PCSX2 cores speak too. `net.c` puts a
+  client on the NIC's hub. Each `retro_run()` advances at its start, at every
+  grant it stops the vCPU at, and publishes its end; it promises 2 ms ahead,
+  so what the NIC sends is stamped at that promise, and what arrives is handed
+  to the NIC at its landing tick. The link is up while another console is on
+  the hub, so games find each other the way two consoles on a crossover cable
+  did (system link needs no DHCP server).
+- Save states, with Deterministic Timing: the machine as QEMU migrates it
+  (RAM, devices, the guest's clock), what the guest has written to its hard
+  disk (kept in memory, see `block/xemu-cow.c`, and never written to the
+  image, so nothing the guest saves there outlives the session but in a save
+  state), and the link's state. A save is loaded straight back, so the machine
+  runs on from it as it does from the save loaded. Rewind works; a state is
+  about 30 MB.
 - `xemu_libretro.info` in this directory is the matching core info file.
 
 Set `XEMU_LIBRETRO_LOG=<file>` to send the core's stdout/stderr (QEMU's own

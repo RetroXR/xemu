@@ -1,0 +1,34 @@
+# An Xbox and the link test core on one Ethernet hub, the shared medium
+# that protocol "ethernet" joins with no cable line. The Xbox boots Halo
+# with Deterministic Timing while the test core broadcasts seeded payloads
+# on a 1 GHz clock with the Xbox's frame of 16666667 ticks; the Xbox's NIC
+# hears them as frames for no address of its own. A save in the middle;
+# then the test core's port leaves the hub and joins it again (a hub has no
+# cable to pull: the core detaches and re-attaches it), and a reset of the
+# Xbox.
+#
+#   make -C samples/link/harness proof PROOF=$PWD/tests/link/xemu_idle_lan.scn \
+#      BIND='xemu=/abs/xemu_libretro.so halo=/abs/halo.iso sys=/abs/system/xemu \
+#            test=/abs/link_test_libretro.so'
+#
+# halo is any Xbox disc image (Halo: Combat Evolved here); sys is a folder
+# named xemu with the MCPX ROM, a BIOS and a hard disk image.
+system sys
+console 0 core=xemu rom=halo
+console 1 core=test
+option 0 xemu_deterministic enabled
+option 0 xemu_renderer vulkan
+option 1 link_test_protocol_0 ethernet
+option 1 link_test_rate_0 1000000000
+option 1 link_test_fps 1000000000/16666667
+option 1 link_test_shared_0 on
+option 1 link_test_max_ports_0 0
+option 1 link_test_send_0 broadcast
+option 1 link_test_steps 8
+option 1 link_test_detach_0 70
+option 1 link_test_reattach_0 85
+60 save mid
+60 checkpoint mid
+130 reset 0
+160 checkpoint last
+160 end

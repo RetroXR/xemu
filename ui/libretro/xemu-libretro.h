@@ -100,12 +100,21 @@ void xemu_libretro_options_register(bool (*environ_cb)(unsigned cmd,
 
 /*
  * Ethernet: the console's network port on the frontend's link bus.
- * init and finalize run on the core thread with the BQL held, after the
- * machine is created; attach and detach on the frontend's thread.
+ * init runs on the core thread with the BQL held, after the machine is
+ * created; everything else on the frontend's thread, the frame calls inside
+ * retro_run() with the vCPU parked. Ticks are QEMU_CLOCK_VIRTUAL ns.
  */
 void xemu_libretro_net_init(void);
-void xemu_libretro_net_attach(bool (*environ_cb)(unsigned cmd, void *data));
+void xemu_libretro_net_attach(bool (*environ_cb)(unsigned cmd, void *data),
+                              bool deterministic);
 void xemu_libretro_net_detach(void);
+void xemu_libretro_net_frame_start(int64_t now, int64_t end);
+int64_t xemu_libretro_net_grant(void);
+void xemu_libretro_net_advance(int64_t now, int64_t end);
+void xemu_libretro_net_frame_end(int64_t end);
+/* The link's part of a save state, at a frame edge; load with the BQL */
+GByteArray *xemu_libretro_net_save_state(void);
+bool xemu_libretro_net_load_state(const void *data, size_t size);
 
 /* Messages for the user, shown from retro_run */
 void xemu_libretro_flush_messages(bool (*environ_cb)(unsigned cmd, void *data));
