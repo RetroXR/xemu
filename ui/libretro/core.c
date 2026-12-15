@@ -29,6 +29,9 @@
 #include "qemu/module.h"
 #include "qemu/thread.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
+#include "exec/icount.h"
+#include "system/cpus.h"
 #include "qapi/error.h"
 #include "qapi/qapi-commands-block.h"
 #include "block/accounting.h"
@@ -69,6 +72,13 @@
 #define START_TIMEOUT_US (60 * G_USEC_PER_SEC)
 #define AUDIO_FRAMES_PER_RUN 2048
 #define FRAME_RATE 60.0
+/*
+ * Deterministic mode: each retro_run() covers this much guest time
+ * (QEMU_CLOCK_VIRTUAL ns, which icount counts in instructions), and the guest
+ * runs only inside retro_run(). 1/60 s, rounded to a whole ns.
+ */
+#define FRAME_SPAN_NS 16666667LL
+#define DET_FRAME_RATE (1e9 / FRAME_SPAN_NS)
 #define DEVICE_CONTROLLER_S RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0)
 
 static retro_environment_t environ_cb;
@@ -82,6 +92,18 @@ static struct retro_rumble_interface rumble_iface;
 static bool have_rumble;
 static bool can_dupe;
 static GThread *retro_thread;
+
+/*
+ * The machine runs deterministically: icount with a fixed shift and no
+ * sleeping, so that the guest's clock counts instructions; the vCPU runs only
+ * up to a limit retro_run() sets (icount_run_until()); and every device that
+ * did something at a moment of the host's choosing does it at an instant of
+ * guest time instead. Chosen when the machine is created.
+ */
+static bool det_mode;
+/* The guest time (QEMU_CLOCK_VIRTUAL ns) of the current frame edge */
+static int64_t frame_edge;
+static QEMUTimer *vblank_timer;
 
 typedef enum FrameState {
     FRAME_IDLE,
@@ -324,6 +346,15 @@ static void *vblank_thread_fn(void *opaque)
     return NULL;
 }
 
+/* Deterministic mode: a vblank at every frame edge, in guest time */
+static void det_vblank(void *opaque)
+{
+    graphic_hw_update(dcl.con);
+    /* The vblank of the next frame edge: edges are whole spans from 0 */
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    timer_mod(vblank_timer, (now / FRAME_SPAN_NS + 1) * FRAME_SPAN_NS);
+}
+
 static void display_early_init(DisplayOptions *o)
 {
     assert(o->type == DISPLAY_TYPE_XEMU);
@@ -340,8 +371,13 @@ static void display_init(DisplayState *ds, DisplayOptions *o)
     dcl.con = con;
     register_displaychangelistener(&dcl);
 
-    qemu_thread_create(&vblank_thread, "vblank-timer", vblank_thread_fn, NULL,
-                       QEMU_THREAD_JOINABLE);
+    if (det_mode) {
+        vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, det_vblank, NULL);
+        timer_mod(vblank_timer, FRAME_SPAN_NS);
+    } else {
+        qemu_thread_create(&vblank_thread, "vblank-timer", vblank_thread_fn,
+                           NULL, QEMU_THREAD_JOINABLE);
+    }
 
     qemu_sem_post(&display_init_sem);
 }
@@ -366,8 +402,29 @@ static void *qemu_thread_fn(void *opaque)
 {
     static char arg0[] = "xemu";
     static char arg_trace[] = "-trace";
-    static char *argv[1 + 2 * 8 + 1] = { arg0 };
+    static char *argv[1 + 2 * 8 + 6 + 1] = { arg0 };
     int argc = 1;
+
+    if (det_mode) {
+        /*
+         * The guest's clock counts instructions, 2 ns each, and idle time
+         * passes at once; its calendar starts at a fixed date and runs on
+         * that clock; and nothing plays sound on the host's schedule.
+         */
+        static char a_icount[] = "-icount", v_icount[] = "shift=1,sleep=off";
+        static char a_rtc[] = "-rtc";
+        static char v_rtc[] = "base=2001-11-15T12:00:00,clock=vm";
+        static char a_audio[] = "-audio", v_audio[] = "none";
+        argv[argc++] = a_icount;
+        argv[argc++] = v_icount;
+        argv[argc++] = a_rtc;
+        argv[argc++] = v_rtc;
+        argv[argc++] = a_audio;
+        argv[argc++] = v_audio;
+        xemu_deterministic = true;
+        /* Parked at the start until the first retro_run() */
+        icount_set_run_limit(0);
+    }
 
     /* QEMU trace events, e.g. "usb_msd_*,usb_desc_*", go to stderr */
     const char *trace = g_getenv("XEMU_LIBRETRO_TRACE");
@@ -441,7 +498,12 @@ static void process_commands(void)
         }
         g_free(disc_path);
     }
-    if (reset) {
+    if (reset && det_mode) {
+        /* At the frame edge, where the vCPU is parked */
+        pause_all_vcpus();
+        qemu_system_reset(SHUTDOWN_CAUSE_HOST_UI);
+        resume_all_vcpus();
+    } else if (reset) {
         qemu_system_reset_request(SHUTDOWN_CAUSE_HOST_UI);
     }
     if (resume && !runstate_is_running()) {
@@ -534,7 +596,10 @@ static void *core_thread_fn(void *opaque)
     while (!qatomic_read(&qemu_exiting)) {
         xemu_libretro_video_pump_events();
 
-        process_commands();
+        if (!det_mode) {
+            /* Deterministic: retro_run() makes them at a frame edge */
+            process_commands();
+        }
         flush_written_disks();
         report_memory_units();
 
@@ -651,13 +716,17 @@ static void apply_variables(bool startup)
     unsigned ticket = ++cmds_posted;
     g_cond_broadcast(&state_cond);
     int64_t deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
-    while (!startup && core_state == CORE_RUNNING &&
+    while (!det_mode && !startup && core_state == CORE_RUNNING &&
            (int)(cmds_done - ticket) < 0) {
         if (!g_cond_wait_until(&state_cond, &state_lock, deadline)) {
             break;
         }
     }
+    bool now = det_mode && !startup && core_state == CORE_RUNNING;
     g_mutex_unlock(&state_lock);
+    if (now) {
+        process_commands();
+    }
 
     int scale = get_scale_variable();
     if (scale != surface_scale || startup) {
@@ -1273,7 +1342,7 @@ static void machine_get_system_av_info(struct retro_system_av_info *info)
 {
     memset(info, 0, sizeof(*info));
     fill_geometry(&info->geometry);
-    info->timing.fps = FRAME_RATE;
+    info->timing.fps = det_mode ? DET_FRAME_RATE : FRAME_RATE;
     info->timing.sample_rate = XEMU_LIBRETRO_AUDIO_RATE;
 }
 
@@ -1316,6 +1385,9 @@ static void machine_reset(void)
     g_mutex_lock(&state_lock);
     cmd_reset = true;
     g_mutex_unlock(&state_lock);
+    if (det_mode && game_loaded) {
+        process_commands();
+    }
 }
 
 static void set_input_descriptors(void)
@@ -1527,6 +1599,14 @@ static bool machine_load(const char *game_path, int console)
     if (!configure(game_path)) {
         return false;
     }
+    det_mode = variable_is("xemu_deterministic", "enabled", true);
+    if (det_mode) {
+        /*
+         * The host's FPU keeps x87 registers in its own form, so that one
+         * the guest has emptied holds what the host left there
+         */
+        g_config.perf.hard_fpu = false;
+    }
 
     core_state = CORE_STARTING;
     qemu_thread_create(&core_thread, "xemu-libretro", core_thread_fn, NULL,
@@ -1595,6 +1675,11 @@ static void machine_unload(void)
     cmd_eject = true;
     unsigned ticket = ++cmds_posted;
     g_cond_broadcast(&state_cond);
+    if (det_mode) {
+        g_mutex_unlock(&state_lock);
+        process_commands();
+        g_mutex_lock(&state_lock);
+    }
 
     int64_t deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
     while (core_state == CORE_RUNNING && (int)(cmds_done - ticket) < 0) {
@@ -1851,6 +1936,27 @@ static void pace_run(bool have_frame, int64_t wait_ns)
     }
 }
 
+/*
+ * Deterministic mode: run the guest for one frame's span. The vCPU stops at
+ * each limit, an instruction past it at most (the next frame starts from the
+ * frame edge, which carries that over), with the timers due there run.
+ */
+static void det_run_span(void)
+{
+    int64_t end = frame_edge + FRAME_SPAN_NS;
+
+    g_mutex_lock(&state_lock);
+    bool pending = cmd_reset || cmd_sync_ports || cmd_scale || cmd_pause ||
+                   cmd_resume || cmd_eject || cmd_load_disc;
+    g_mutex_unlock(&state_lock);
+    if (pending) {
+        process_commands();
+    }
+
+    icount_run_until(end);
+    frame_edge = end;
+}
+
 RETRO_API void retro_run(void)
 {
     if (bound) {
@@ -1871,6 +1977,10 @@ static void machine_run(void)
     poll_input();
     xemu_libretro_flush_messages(environ_cb);
 
+    if (det_mode) {
+        det_run_span();
+    }
+
     /* Ask the core thread for a frame and give it a moment to deliver */
     XemuLibretroFrame f = { 0 };
     bool have_frame = false;
@@ -1883,7 +1993,10 @@ static void machine_run(void)
     }
     int64_t deadline = asked + FRAME_TIMEOUT_US;
     while (frame_state != FRAME_READY) {
-        if (!g_cond_wait_until(&state_cond, &state_lock, deadline)) {
+        if (det_mode) {
+            /* The picture of this frame edge, however long it takes */
+            g_cond_wait(&state_cond, &state_lock);
+        } else if (!g_cond_wait_until(&state_cond, &state_lock, deadline)) {
             break;
         }
     }
@@ -1937,6 +2050,16 @@ static void machine_run(void)
      */
     static int16_t audio_buf[AUDIO_FRAMES_PER_RUN * 2];
     static double audio_frames_owed;
+    if (det_mode) {
+        /* All the APU made in this frame's span, and nothing else */
+        size_t n;
+        while ((n = xemu_libretro_audio_pop(audio_buf, AUDIO_FRAMES_PER_RUN))) {
+            if (audio_batch_cb) {
+                audio_batch_cb(audio_buf, n);
+            }
+        }
+        return;
+    }
     audio_frames_owed += XEMU_LIBRETRO_AUDIO_RATE / FRAME_RATE;
     size_t want = MIN((size_t)audio_frames_owed, AUDIO_FRAMES_PER_RUN);
     audio_frames_owed -= want;

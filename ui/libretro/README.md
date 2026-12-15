@@ -95,8 +95,24 @@ Content is an XISO image. Starting without content boots the dashboard.
 
 ## How it works
 
-QEMU can neither be stepped a frame at a time nor be torn down and started
-again in the same process, so this is not a conventional core:
+With **Deterministic Timing** (`xemu_deterministic`, on by default, read when
+the machine is created) the machine runs in step with the frontend:
+
+- QEMU counts instructions (`-icount shift=1,sleep=off`): the guest's clock
+  is 2 ns an instruction, and idle time passes at once. Each `retro_run()`
+  runs the vCPU for 16666667 ns of that clock and returns with it parked at
+  the frame's end (`icount_run_until()`), so the frontend's frame rate is
+  1e9 / 16666667.
+- Nothing the guest can see happens at a moment of the host's choosing: the
+  GPU's FIFO runs to idle after every register write of the guest's, the
+  APU's frames and the vblank come from QEMU_CLOCK_VIRTUAL timers, disk
+  requests finish at the instant they were made, AC'97 playback and the RTC
+  run on guest time, input is read whenever the guest asks, and an EEPROM
+  generated for a console is the same every time.
+- The picture is the one of the frame's end, and the audio is all the APU
+  made in the frame.
+
+Disabled, it is the core as before:
 
 - The machine free-runs in real time on QEMU's own threads, exactly as in
   standalone xemu. `retro_run()` fetches the most recent frame, takes one video
