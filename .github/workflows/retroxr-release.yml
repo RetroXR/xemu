@@ -9,6 +9,7 @@
 #   Windows  xemu_libretro.dll.zip           containing xemu_libretro.dll
 #   Android  xemu_libretro_android.so.zip    containing xemu_libretro_android.so
 #   Linux    xemu_libretro.so.zip            containing xemu_libretro.so
+#   Linux arm64 xemu_libretro_arm64.so.zip      containing xemu_libretro.so
 #   and      LICENSE-<platform>.txt          scripts/gen-license.py's notices
 #
 # retroxr-xemu-libretro-v1 and -v2 were built by hand, in the same containers
@@ -191,8 +192,16 @@ jobs:
   # The oldest Ubuntu runner: a shared library loads only against a glibc at
   # least as new as the one it was linked with.
   linux:
-    name: Linux x86_64
-    runs-on: ubuntu-22.04
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    # arm64 on GitHub's native arm64 runner (no cross compile): the same build,
+    # published beside the x86_64 one with an _arm64 suffix. The x86_64 asset
+    # keeps its old name, which retroXR builds already out there download.
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04, suffix: '' }
+          - { arch: arm64, runner: ubuntu-22.04-arm, suffix: _arm64 }
     steps:
       - uses: actions/checkout@v6
         with:
@@ -219,7 +228,7 @@ jobs:
         id: deps
         with:
           path: ${{ runner.temp }}/deps-linux
-          key: xemu-deps-linux-${{ hashFiles('ui/libretro/build-deps.sh') }}
+          key: xemu-deps-linux-${{ matrix.arch }}-${{ hashFiles('ui/libretro/build-deps.sh') }}
 
       - name: Build dependencies
         if: steps.deps.outputs.cache-hit != 'true'
@@ -255,14 +264,15 @@ jobs:
             exit 1
           fi
           python3 -c "import ctypes, os; l = ctypes.CDLL(os.path.abspath('stage/xemu_libretro.so'), mode=os.RTLD_NOW); print('retro_api_version', l.retro_api_version())"
-          (cd stage && zip -q -X ../out/xemu_libretro.so.zip xemu_libretro.so)
-          cp dist/LICENSE.txt out/LICENSE-linux.txt
+          (cd stage && zip -q -X ../out/xemu_libretro${{ matrix.suffix }}.so.zip xemu_libretro.so)
+          # One leg brings the licence; two would collide in the merged download.
+          if [ "${{ matrix.arch }}" = x86_64 ]; then cp dist/LICENSE.txt out/LICENSE-linux.txt; fi
           file stage/xemu_libretro.so
           ls -lh stage out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux
+          name: linux${{ matrix.suffix }}
           path: out/*
           if-no-files-found: error
 
@@ -328,6 +338,7 @@ jobs:
             dist/xemu_libretro.dll.zip \
             dist/xemu_libretro_android.so.zip \
             dist/xemu_libretro.so.zip \
+            dist/xemu_libretro_arm64.so.zip \
             dist/LICENSE-windows.txt \
             dist/LICENSE-android.txt \
             dist/LICENSE-linux.txt \
